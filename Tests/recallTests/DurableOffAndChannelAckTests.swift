@@ -157,6 +157,84 @@ final class DurableOffAndChannelAckTests: XCTestCase {
         XCTAssertTrue(state.wantsRecording)
     }
 
+    /// The notification observer is there before the scene hands over the container.
+    func testAnOnThatCameBeforeTheContainerIsCarriedOutOnceItIsThere() async throws {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+        // Holds the engine start before it touches the audio session.
+        var release: CheckedContinuation<Void, Never>?
+        AudioFinalizationQueue.shared.enqueue { await withCheckedContinuation { release = $0 } }
+        await Task.yield()
+
+        let model = RecordingViewModel()
+        state.applyExternalToggle(true)
+        await model.handleExternalToggle()
+        XCTAssertNil(model.engine)
+        model.setModelContainer(try ModelContainer(
+            for: AudioChunk.self, MediaChunk.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true)))
+        for _ in 0..<50 where model.engine == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(model.engine)
+
+        model.turnOff()
+        release?.resume()
+        await AudioFinalizationQueue.shared.wait()
+    }
+
+    /// Control Center stores its OFF before the notification arrives. A start already under way
+    /// used to return over it and leave its engine capturing, without a monitor, to whoever came next.
+    func testAStartThatFindsAnOffStoredCarriesItOut() async throws {
+        try await runStartOverALateOff(replacedByAnotherStart: false)
+    }
+
+    /// The second start replaces the first, so the OFF it finds is its to carry out.
+    func testAStartThatReplacesAnotherCarriesOutTheOffItFinds() async throws {
+        try await runStartOverALateOff(replacedByAnotherStart: true)
+    }
+
+    private func runStartOverALateOff(replacedByAnotherStart: Bool) async throws {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+        var release: CheckedContinuation<Void, Never>?
+        AudioFinalizationQueue.shared.enqueue { await withCheckedContinuation { release = $0 } }
+        await Task.yield()
+
+        let model = RecordingViewModel()
+        state.userStopIntent = false
+        let container = try ModelContainer(
+            for: AudioChunk.self, MediaChunk.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let start = Task { await model.start(modelContainer: container) }
+        for _ in 0..<50 where model.engine == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let engine = try XCTUnwrap(model.engine)
+        state.userStopIntent = true        // stored by the other process, its notification not here yet
+        if replacedByAnotherStart { await model.start(modelContainer: container) }
+        release?.resume()
+        await start.value
+        XCTAssertTrue(engine.userStopped, "the start itself carried out the OFF")
+        XCTAssertEqual(engine.state, .idle)
+        XCTAssertFalse(BackgroundKeepAlive.shared.isPlaying)
+        await AudioFinalizationQueue.shared.wait()
+    }
+
+    /// Control Center and the app both write what is shown; the last write may be the stale one.
+    func testHandlingAToggleSettlesWhatControlCenterShows() async {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+
+        let model = RecordingViewModel()
+        for on in [false, true] {
+            state.applyExternalToggle(on)
+            state.isRecording = !on
+            await model.handleExternalToggle()
+            XCTAssertEqual(state.isRecording, on)
+        }
+    }
+
     func testOnlyTheOwnersToggleNotifiesTheApp() async throws {
         let state = RecordingStateManager.shared
         let savedRecording = state.isRecording

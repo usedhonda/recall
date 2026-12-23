@@ -16,6 +16,8 @@ final class RecordingViewModel {
 
     var engine: AudioRecordingEngine?
     private var lastModelContainer: ModelContainer?
+    /// An ON from Control Center arrived before the scene handed over the container.
+    private var onAwaitsContainer = false
     var isRecording: Bool { engine?.state == .recording }
     var isListening: Bool { engine?.state == .listening }
     /// Recording lane is live. Explicitly false when no engine exists yet — a nil
@@ -189,18 +191,18 @@ final class RecordingViewModel {
         retryTask?.cancel()
         retryTask = nil
         for attempt in 1...maxStartRetries {
-            guard acceptsRecordingOperation(operation) else { return }
+            guard mayContinue(operation) else { return }
             do {
                 if engine == nil {
                     engine = AudioRecordingEngine()
                     engine?.setModelContainer(modelContainer)
                 }
                 try await engine?.start()
-                guard acceptsRecordingOperation(operation) else { return }
+                guard mayContinue(operation) else { return }
                 errorMessage = nil
                 logger.info("Recording started")
                 await restorePreferredMicMode()
-                guard acceptsRecordingOperation(operation) else { return }
+                guard mayContinue(operation) else { return }
 
                 // Resume upload queue if not already running
                 if !UploadManager.shared.isUploading {
@@ -213,7 +215,7 @@ final class RecordingViewModel {
                 startMusicAutoSwitch()
                 return
             } catch {
-                guard acceptsRecordingOperation(operation) else { return }
+                guard mayContinue(operation) else { return }
                 logger.error("Engine start attempt \(attempt)/\(self.maxStartRetries) failed: \(error)")
                 ActivityLogger.shared.log(.error, "ENGINE start failed (#\(attempt)): \(error)")
                 if attempt < maxStartRetries {
@@ -230,17 +232,30 @@ final class RecordingViewModel {
         }
     }
 
+    /// False once a newer start or an OFF has taken over from this one.
+    private func mayContinue(_ operation: UUID) -> Bool {
+        recordingOperationGeneration.accepts(operation) && !carriedOutStoredOff()
+    }
+
+    /// Control Center stores its OFF before the notification reaches the app, so whoever finds it
+    /// stored first carries it out. Left to the notification, the engine could go on capturing, and
+    /// an ON that follows at once would find it running without a monitor.
+    private func carriedOutStoredOff() -> Bool {
+        guard !RecordingStateManager.shared.wantsRecording else { return false }
+        stop()
+        return true
+    }
+
     private func scheduleBackgroundRetry(modelContainer: ModelContainer) {
         retryTask?.cancel()
+        let operation = recordingOperationGeneration.token
         let ladder = RecordingRetryLadder()
         retryLadder = ladder
         retryTask = Task { [weak self] in
             var attempt = 0
             while !Task.isCancelled {
                 let delaySec = await ladder.waitForNextAttempt()
-                guard let self, !Task.isCancelled else { return }
-                // An OFF from Control Center is stored before its notification arrives here.
-                guard !RecordingStateManager.shared.userStopIntent else { return }
+                guard let self, !Task.isCancelled, self.mayContinue(operation) else { return }
                 guard self.engine?.state == .idle else {
                     // Started by another path, a microphone switch for one: keep watch over it.
                     self.startHealthMonitor(modelContainer: modelContainer)
@@ -255,7 +270,7 @@ final class RecordingViewModel {
                 self.engine?.setModelContainer(modelContainer)
                 do {
                     try await self.engine?.start()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.mayContinue(operation) else { return }
                     self.errorMessage = nil
                     ActivityLogger.shared.log(.state, "Background retry #\(attempt) SUCCESS")
                     if !UploadManager.shared.isUploading {
@@ -301,8 +316,7 @@ final class RecordingViewModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled else { return }
-                // The OFF that stored a stop ends this monitor when its notification arrives.
-                guard !RecordingStateManager.shared.userStopIntent else { continue }
+                guard !self.carriedOutStoredOff() else { return }
 
                 guard let engine = self.engine else {
                     ActivityLogger.shared.log(.error, "HealthMonitor: engine is nil — recreating")
@@ -364,25 +378,33 @@ final class RecordingViewModel {
         }
     }
 
-    /// Remember the container so a toggle arriving outside the view tree can start.
+    /// Remember the container so a toggle arriving outside the view tree can start, and carry out
+    /// an ON that came before it.
     func setModelContainer(_ modelContainer: ModelContainer) {
         lastModelContainer = modelContainer
+        guard onAwaitsContainer else { return }
+        onAwaitsContainer = false
+        Task { await handleExternalToggle() }
     }
 
     /// Apply the Control Center toggle. Every outcome is written to the activity log:
     /// a toggle that did nothing used to leave no trace at all.
     func handleExternalToggle(modelContainer: ModelContainer? = nil) async {
+        // Both processes write what Control Center shows. The notification follows the other
+        // one's write, so writing it here settles it.
+        syncSharedState()
         let desired = RecordingStateManager.shared.wantsRecording
         let current = isActive
 
         guard desired != current else {
             if !desired {
-                // Idle is not proof nothing is pending: a start may be waiting in its
-                // retry back-off. Invalidate that work; the engine and the audio session are
-                // not touched. The silent player recovery leaves running ends with it.
+                // Idle is not proof nothing is pending: a start may be suspended or waiting in
+                // its retry back-off. Invalidate that work, and end what it leaves behind: the
+                // silent player, and an audio session that would hold a Bluetooth route.
                 cancelPendingRecordingWork()
                 engine?.cancelPendingStart()
                 if BackgroundKeepAlive.shared.isPlaying { BackgroundKeepAlive.shared.stop() }
+                AudioSessionManager.shared.deactivate()
             }
             ActivityLogger.shared.log(.state, "External toggle: ignored — already \(current ? "recording" : "stopped")")
             return
@@ -390,7 +412,8 @@ final class RecordingViewModel {
 
         if desired {
             guard let container = modelContainer ?? lastModelContainer else {
-                ActivityLogger.shared.log(.error, "External toggle: start requested but no model container yet")
+                onAwaitsContainer = true
+                ActivityLogger.shared.log(.state, "External toggle: start waits for the model container")
                 return
             }
             logger.info("External toggle: starting recording")

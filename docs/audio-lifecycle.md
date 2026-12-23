@@ -40,6 +40,12 @@ notifies nobody. While both values decided and the app answered its own writes, 
 just after an OFF hid that OFF, an ON read half written was stored as an OFF, and opening the app
 after a launch called `start` twice.
 
+Control Center stores its switch before the notification reaches the app. Whoever finds an OFF stored
+first carries it out: a start, the retry loop or the health monitor. An OFF that finds no engine
+running ends what is pending: the suspended start, the retry loop, the silent player and the audio
+session, which would otherwise hold a Bluetooth route. An ON that comes before the scene has handed
+over the model container is carried out when it does.
+
 Short-chunk policy is unchanged: at most 0.5 s is discarded, below the configured minimum
 is held pending, and forced pending finalization discards buffers under 3 s. Encoding or
 resampling failures record an explicit audio-original gap; hardware-rate bytes are never

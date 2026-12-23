@@ -20,6 +20,7 @@
 | 257,000 retained outbox rows (403 MB): four full scans per admission, 28 per usage report, twice a minute. | Per-lane totals kept by temporary triggers, and an index over rows still owed. |
 | `smart-ring-history.json` (8.9 MB) was rewritten 5 to 12 times per sync. | `smart-ring-history/history.sqlite`, one row per record; the JSON is imported once and kept. |
 | Review: Control Center stores its OFF before the notification arrives; a retry or the health monitor could start the engine in between and hide the OFF. The first correction could store a new ON as an OFF. | One stored value is the switch and only the owner's ON and OFF write it (`docs/audio-lifecycle.md`). |
+| Review: an OFF from Control Center during a start or its retry wait left the audio session active, and a quick ON after it could leave the engine without a monitor. | Whoever finds the OFF stored first carries it out (a start, the retry loop, the health monitor); an OFF over an idle engine also gives the session back. |
 | A process deployed over a stored OFF never reached the recovery on opening, also after the owner had turned recording on again. | Opening the app asks for recovery before the launch rule is applied. |
 | Review: a failed first start was retried by the engine as well as the retry loop; the engine's own retry captures without the watchdog and ends the loop. | The retry loop is the only owner. |
 | Review: an OFF that arrives while Location or Health is reading, or before a due location heartbeat runs, did not stop that send. | Both check the switch again before a new send. |
@@ -35,6 +36,11 @@ the glasses switch below.
   every build so far showed and ran the stream as ON. Honoring the switch would have turned it off by
   the update alone, so that value is dropped (`AppSettings.dropUnheededGlassesOff`); an OFF set by
   this build is marked and stays. Location, Health and Media were stored ON.
+- The app used to answer its own write of the flag Control Center shows with a second `start`, which
+  cut the first one short after one attempt. A single `start` lasts for all its attempts, so on
+  opening the app the location drain and the other streams no longer wait for it. What the server
+  hears at launch is unchanged: the silent launch path starts the streams and sends the first channel
+  status before the scene is active, in every launch in the phone's logs and in the simulator.
 - Region enter and exit events still send while a stop is being processed: greetings must not be
   late, and regions are unregistered by the same OFF.
 - The outbox totals live in the connection's temporary schema. The file format is unchanged, so an
@@ -56,7 +62,7 @@ the glasses switch below.
 
 ## Validation
 
-- Simulator (iPhone 15, iOS 17.5): the full `recallTests` target passes, 188 tests.
+- Simulator (iPhone 15, iOS 17.5): the full `recallTests` target passes, 192 tests.
 - Removing the flush guard reproduces the phone's crash message in `HubRawStreamTests`; removing
   `forgetPosition()` fails `LocationOffTests`.
 - The app itself, launched in a clean simulator with a stored audio stop: Location, Health and
@@ -65,7 +71,9 @@ the glasses switch below.
 - The same app driven with Control Center's own two values and notification, microphone denied: an
   ordinary launch calls `start` once (twice before); an ON whose notification is handled
   between the two values starts it; a deployment launch over an OFF stays silent. With a start that
-  cannot succeed, opening the app ends the retry wait in that deployed process too.
+  cannot succeed, opening the app ends the retry wait in that deployed process too, and an OFF
+  during that wait deactivates the audio session. An OFF stored without any notification ends the
+  recording within 5 s.
 - The phone's own ring archive (10,000 records) imported in the simulator: same order, times and
   queue state, and every record encodes to the same bytes as before. The copy was deleted.
 - Outbox, old and new code on the same generated 257,000-row file on a Mac: usage report about
@@ -79,3 +87,7 @@ the glasses switch below.
 - A media upload the server accepted just before the process ended is sent again; before #18 it
   stayed in the uploading state for good. `/ingest-media` has no agreed idempotency key.
 - Media OFF also reports "not playing", which the automatic microphone switch reads in HFP mode.
+- The Audio toggle in the app shows the engine, not the switch: while a failed start waits for its
+  retry it reads OFF, and a tap starts again instead of switching off (Control Center can switch it
+  off). What the toggle shows is visible UI, so this is a proposal to the owner.
+- Health OFF stops every send at once; an aggregation already running finishes its local reads.
