@@ -311,9 +311,9 @@ final class AudioRecordingEngine {
             state = .idle
             throw AudioFormatError.installTapException(reason)
         } catch {
+            // The caller retries with a new engine. A second retry from in here would start
+            // capture without the watchdog and end the caller's.
             activity.log(.error, snapshotAudioState(prefix: "start failed"))
-            consecutiveRestartFailures += 1
-            scheduleRecoveryRetry(reason: "start invalid format")
             throw error
         }
         let hwSampleRate = hwFormat.sampleRate

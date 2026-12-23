@@ -14,17 +14,20 @@ final class RecordingStateManager {
         defaults = UserDefaults(suiteName: Self.appGroupID) ?? .standard
     }
 
+    /// What Control Center shows. Writing it asks nobody to act: only `applyExternalToggle`
+    /// notifies the app.
     var isRecording: Bool {
         get { defaults.bool(forKey: isRecordingKey) }
         set {
             defaults.set(newValue, forKey: isRecordingKey)
             defaults.synchronize()
-            postDarwinNotification()
         }
     }
 
-    /// Durable user stop intent. This is intentionally separate from
-    /// AudioRecordingEngine.userStopped, which is an in-memory watchdog guard.
+    /// The owner's switch: true from an OFF until the next ON. Only the owner's ON and OFF write
+    /// it (the Audio toggle in the app, and `applyExternalToggle`); everything automatic reads it.
+    /// It is intentionally separate from AudioRecordingEngine.userStopped, which is an in-memory
+    /// watchdog guard.
     var userStopIntent: Bool {
         get { defaults.bool(forKey: userStopIntentKey) }
         set {
@@ -33,6 +36,10 @@ final class RecordingStateManager {
         }
     }
 
+    /// What the owner asked for last. One stored value decides: with two, the app could read a
+    /// switch half written by Control Center, or its own report of the engine, as a command.
+    var wantsRecording: Bool { !userStopIntent }
+
     /// Control Center / App Intents switch. An OFF is saved as the durable stop intent in the
     /// same step, because the app process may not exist yet to apply it: a later launch,
     /// retry or pending start must still find the owner's stop. An ON clears it the same way,
@@ -40,9 +47,10 @@ final class RecordingStateManager {
     func applyExternalToggle(_ on: Bool) {
         userStopIntent = !on
         isRecording = on
+        postDarwinNotification()
     }
 
-    func postDarwinNotification() {
+    private func postDarwinNotification() {
         let name = CFNotificationName(Self.darwinNotificationName as CFString)
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         CFNotificationCenterPostNotification(center, name, nil, nil, true)

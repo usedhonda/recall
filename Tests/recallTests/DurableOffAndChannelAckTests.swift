@@ -1,3 +1,4 @@
+import SwiftData
 import UIKit
 import XCTest
 @testable import recall
@@ -86,8 +87,11 @@ final class DurableOffAndChannelAckTests: XCTestCase {
         XCTAssertTrue(state.userStopIntent, "OFF saves the stop even if the app process never runs")
         XCTAssertFalse(state.isRecording)
 
-        // The app handles the toggle while the engine is idle (nothing "active").
+        // The app handles the toggle while the engine is idle (nothing "active"), but the silent
+        // player that recovery relies on is still running.
+        BackgroundKeepAlive.shared.start()
         await model.handleExternalToggle()
+        XCTAssertFalse(BackgroundKeepAlive.shared.isPlaying)
         XCTAssertFalse(model.acceptsRecordingOperation(pendingStart),
                        "the pending start must not resume capture after the OFF")
 
@@ -100,6 +104,74 @@ final class DurableOffAndChannelAckTests: XCTestCase {
         XCTAssertFalse(state.userStopIntent, "an ON saved while the app is not running must survive until it launches")
         model.recordingOperationGeneration.invalidate()
         XCTAssertTrue(model.acceptsRecordingOperation(model.recordingOperationGeneration.token))
+    }
+
+    func testAStartFinishingAfterAnOffDoesNotHideThatOff() {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+
+        state.applyExternalToggle(true)
+        XCTAssertTrue(state.wantsRecording)
+        state.applyExternalToggle(false)
+        // What Control Center shows is no command, whoever wrote it last.
+        state.isRecording = true
+        XCTAssertFalse(state.wantsRecording)
+    }
+
+    /// Control Center writes two values. A notification handled between them read the new ON as
+    /// an OFF and stored that OFF over it.
+    func testAnOnFromControlCenterSurvivesANotificationHandledHalfwayThroughIt() async {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+
+        let model = RecordingViewModel()   // knows no container, so an ON cannot start capturing here
+        state.applyExternalToggle(false)
+        await model.handleExternalToggle()
+        XCTAssertFalse(state.wantsRecording)
+
+        state.userStopIntent = false       // the first of the two values
+        await model.handleExternalToggle()
+        XCTAssertTrue(state.wantsRecording)
+    }
+
+    func testOnlyTheOwnersToggleNotifiesTheApp() async throws {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+
+        var notices = 0
+        let token = state.observeDarwinNotification { notices += 1 }
+        defer { withExtendedLifetime(token) {} }
+        state.isRecording = true
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(notices, 0, "the app's own report must not come back to it as a command")
+        state.applyExternalToggle(false)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(notices, 1)
+    }
+
+    /// Launches and the health monitor call `start` too.
+    func testAStartDoesNothingOverAStoredStop() async throws {
+        let state = RecordingStateManager.shared
+        let savedRecording = state.isRecording
+        let savedStop = state.userStopIntent
+        defer { state.isRecording = savedRecording; state.userStopIntent = savedStop }
+
+        let model = RecordingViewModel()
+        state.userStopIntent = false
+        model.turnOff()
+        XCTAssertTrue(state.userStopIntent)
+        XCTAssertFalse(state.isRecording)
+        let container = try ModelContainer(for: AudioChunk.self, MediaChunk.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        await model.start(modelContainer: container)
+        XCTAssertNil(model.engine)
+        XCTAssertTrue(state.userStopIntent)
     }
 
     func testAnOlderAcknowledgementDoesNotClearANewerChannelChangeAndAFailureStaysDirty() {

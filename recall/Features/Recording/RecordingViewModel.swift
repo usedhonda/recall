@@ -105,6 +105,7 @@ final class RecordingViewModel {
                 try await engine?.start()
                 guard acceptsRecordingOperation(operation),
                       micSwitchGeneration == micRequest else { return }
+                errorMessage = nil
             }
 
         } catch {
@@ -164,10 +165,25 @@ final class RecordingViewModel {
     private var retryLadder: RecordingRetryLadder?
     private var healthCheckTask: Task<Void, Never>?
 
+    /// The Audio toggle in the app, switched on. With `turnOff` and the Control Center switch it
+    /// is the only writer of the owner's switch.
+    func turnOn(modelContainer: ModelContainer) async {
+        RecordingStateManager.shared.userStopIntent = false
+        syncSharedState()
+        await start(modelContainer: modelContainer)
+    }
+
+    /// The Audio toggle in the app, switched off.
+    func turnOff() {
+        RecordingStateManager.shared.userStopIntent = true
+        stop()
+    }
+
+    /// Start capturing, unless a stop is stored: launches and recovery come through here too, and
+    /// none of them may undo the owner's OFF.
     func start(modelContainer: ModelContainer) async {
         recordingOperationGeneration.invalidate()
         let operation = recordingOperationGeneration.token
-        RecordingStateManager.shared.userStopIntent = false
         lastModelContainer = modelContainer
         // This start takes over from a retry loop left waiting by an earlier one.
         retryTask?.cancel()
@@ -223,7 +239,13 @@ final class RecordingViewModel {
             while !Task.isCancelled {
                 let delaySec = await ladder.waitForNextAttempt()
                 guard let self, !Task.isCancelled else { return }
-                guard self.engine?.state == .idle else { return } // recovered
+                // An OFF from Control Center is stored before its notification arrives here.
+                guard !RecordingStateManager.shared.userStopIntent else { return }
+                guard self.engine?.state == .idle else {
+                    // Started by another path, a microphone switch for one: keep watch over it.
+                    self.startHealthMonitor(modelContainer: modelContainer)
+                    return
+                }
                 attempt += 1
                 let lane = ladder.refusals > 0 ? "intLane=\(ladder.refusals)" : "normal"
                 ActivityLogger.shared.log(.state, "Background retry #\(attempt) (delay=\(delaySec)s, \(lane))")
@@ -262,6 +284,7 @@ final class RecordingViewModel {
     /// from in the background (no-ops while it is capturing normally). When the engine never
     /// started, the retry loop owns the lane: end its wait instead of starting a second one.
     func recoverOnForeground() {
+        guard RecordingStateManager.shared.wantsRecording else { return }
         retryLadder?.appOpened()
         engine?.recoverOnForeground()
     }
@@ -278,6 +301,8 @@ final class RecordingViewModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled else { return }
+                // The OFF that stored a stop ends this monitor when its notification arrives.
+                guard !RecordingStateManager.shared.userStopIntent else { continue }
 
                 guard let engine = self.engine else {
                     ActivityLogger.shared.log(.error, "HealthMonitor: engine is nil — recreating")
@@ -309,11 +334,10 @@ final class RecordingViewModel {
         }
     }
 
-    /// Invalidate start / retry work that is suspended while the engine is idle, and keep the
-    /// stop durable. Shared by `stop()` and an OFF that arrives with nothing running.
+    /// Invalidate start / retry work that is suspended while the engine is idle. Shared by
+    /// `stop()` and an OFF that arrives with nothing running.
     private func cancelPendingRecordingWork() {
         recordingOperationGeneration.invalidate()
-        RecordingStateManager.shared.userStopIntent = true
         musicSwitchTask?.cancel()
         musicSwitchTask = nil
         healthCheckTask?.cancel()
@@ -322,7 +346,7 @@ final class RecordingViewModel {
         retryTask = nil
     }
 
-    func stop() {
+    private func stop() {
         cancelPendingRecordingWork()
         engine?.stop(intentional: true)
         AudioSessionManager.shared.deactivate()
@@ -330,8 +354,9 @@ final class RecordingViewModel {
         syncSharedState()
     }
 
+    /// Control Center shows the owner's switch, also while recording is still trying to start.
     func syncSharedState() {
-        RecordingStateManager.shared.isRecording = isActive
+        RecordingStateManager.shared.isRecording = RecordingStateManager.shared.wantsRecording
         if #available(iOS 18.0, *) {
             ControlCenter.shared.reloadControls(
                 ofKind: "com.example.recall.RecordingControl"
@@ -347,16 +372,17 @@ final class RecordingViewModel {
     /// Apply the Control Center toggle. Every outcome is written to the activity log:
     /// a toggle that did nothing used to leave no trace at all.
     func handleExternalToggle(modelContainer: ModelContainer? = nil) async {
-        let desired = RecordingStateManager.shared.isRecording
+        let desired = RecordingStateManager.shared.wantsRecording
         let current = isActive
 
         guard desired != current else {
             if !desired {
                 // Idle is not proof nothing is pending: a start may be waiting in its
-                // retry back-off. Record the stop and invalidate that work; the engine and
-                // the audio session are not touched.
+                // retry back-off. Invalidate that work; the engine and the audio session are
+                // not touched. The silent player recovery leaves running ends with it.
                 cancelPendingRecordingWork()
                 engine?.cancelPendingStart()
+                if BackgroundKeepAlive.shared.isPlaying { BackgroundKeepAlive.shared.stop() }
             }
             ActivityLogger.shared.log(.state, "External toggle: ignored — already \(current ? "recording" : "stopped")")
             return

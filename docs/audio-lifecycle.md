@@ -27,8 +27,18 @@ Both are settled at once when the app comes to the front. Evidence:
 When recording fails to start at all, `RecordingRetryLadder` paces the attempts: 10 s growing
 to 30 min, without a cap. Coming to the front ends the wait in progress and starts the ladder
 over, because that is when iOS grants the microphone; before 2026-12-23 it did not reach the
-wait, so recording could stay off for up to 30 minutes after the app was opened. An owner stop
-cancels the wait, and a new start takes over from a loop left waiting by an earlier one.
+wait, so recording could stay off for up to 30 minutes after the app was opened. A new start
+takes over from a loop left waiting by an earlier one. The loop is the only owner of a failed
+first start: the engine does not also retry by itself, because capture started that way would run
+without the watchdog and the health monitor.
+
+The owner's switch is one stored value, `userStopIntent`. Only the owner's ON and OFF write it:
+the Audio toggle in the app (`turnOn`, `turnOff`) and Control Center (`applyExternalToggle`).
+Launches, the retry loop, the health monitor and the Control Center notification only read it, and
+`start` does nothing over a stored stop. `isRecording` is what Control Center shows; writing it
+notifies nobody. While both values decided and the app answered its own writes, a start finishing
+just after an OFF hid that OFF, an ON read half written was stored as an OFF, and opening the app
+after a launch called `start` twice.
 
 Short-chunk policy is unchanged: at most 0.5 s is discarded, below the configured minimum
 is held pending, and forced pending finalization discards buffers under 3 s. Encoding or

@@ -48,6 +48,12 @@ struct RecallApp: App {
                     guard phase == .active else { return }
                     Task { await HubConnectionMonitor.shared.foreground() }
                     LaunchContext.markUserForeground()
+                    // Foreground is the moment iOS is most likely to grant setActive —
+                    // nudge the engine to recover from a refused activation, an interruption
+                    // that never ended, or a muted input. It does nothing over the owner's stop,
+                    // and comes before the rule below: a process deployed over an OFF skips
+                    // normal startup for good, also once the owner has turned recording on.
+                    recordingViewModel.recoverOnForeground()
                     if LaunchContext.foregroundAction(
                         deploymentPreservesOff: LaunchContext.deploymentPreservesOff,
                         ownerStopped: RecordingStateManager.shared.userStopIntent) == .independentStreamsOnly {
@@ -60,10 +66,6 @@ struct RecallApp: App {
                         }
                         return
                     }
-                    // Foreground is the moment iOS is most likely to grant setActive —
-                    // nudge the engine to recover from a refused activation, an interruption
-                    // that never ended, or a muted input.
-                    recordingViewModel.recoverOnForeground()
                     Task {
                         await runNormalStartup()
                         // Drain location samples queued while backgrounded.
@@ -88,14 +90,12 @@ struct RecallApp: App {
         ConnectivityMonitor.shared.readSSID()
         guard !normalStartupStarted else { return }
         normalStartupStarted = true
-        RecordingStateManager.shared.userStopIntent = false
 
-        // Auto-start recording on launch (recording lane).
-        RecordingStateManager.shared.isRecording = true
-        await recordingViewModel.start(modelContainer: sharedModelContainer)
-
-        // Independent streams (location, health, upload, media/glasses) run
-        // regardless of the recording lane.
+        // Auto-start recording on launch (recording lane), in a task of its own: the
+        // independent streams (location, health, upload, media/glasses) run regardless of the
+        // recording lane, so they do not wait for how its first attempts turn out.
+        recordingViewModel.syncSharedState()
+        Task { await recordingViewModel.start(modelContainer: sharedModelContainer) }
         await startIndependentStreams()
     }
 

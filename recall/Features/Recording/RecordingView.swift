@@ -542,11 +542,11 @@ struct RecordingView: View {
                 neonColor: RecallTheme.Colors.neonCyan
             ) {
                 if viewModel.isActive {
-                    viewModel.stop()
+                    viewModel.turnOff()
                 } else {
                     Task {
                         if let container = modelContainer {
-                            await viewModel.start(modelContainer: container)
+                            await viewModel.turnOn(modelContainer: container)
                         }
                     }
                 }
