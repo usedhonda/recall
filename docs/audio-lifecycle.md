@@ -24,6 +24,12 @@ nothing touches the session, the silent keep-alive player included, until iOS re
 Both are settled at once when the app comes to the front. Evidence:
 `docs/handoff/004-audio-silent-outages.md` (2026-12-23).
 
+When recording fails to start at all, `RecordingRetryLadder` paces the attempts: 10 s growing
+to 30 min, without a cap. Coming to the front ends the wait in progress and starts the ladder
+over, because that is when iOS grants the microphone; before 2026-12-23 it did not reach the
+wait, so recording could stay off for up to 30 minutes after the app was opened. An owner stop
+cancels the wait, and a new start takes over from a loop left waiting by an earlier one.
+
 Short-chunk policy is unchanged: at most 0.5 s is discarded, below the configured minimum
 is held pending, and forced pending finalization discards buffers under 3 s. Encoding or
 resampling failures record an explicit audio-original gap; hardware-rate bytes are never

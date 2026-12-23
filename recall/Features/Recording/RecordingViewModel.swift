@@ -161,6 +161,7 @@ final class RecordingViewModel {
 
     private let maxStartRetries = 3
     private var retryTask: Task<Void, Never>?
+    private var retryLadder: RecordingRetryLadder?
     private var healthCheckTask: Task<Void, Never>?
 
     func start(modelContainer: ModelContainer) async {
@@ -168,6 +169,9 @@ final class RecordingViewModel {
         let operation = recordingOperationGeneration.token
         RecordingStateManager.shared.userStopIntent = false
         lastModelContainer = modelContainer
+        // This start takes over from a retry loop left waiting by an earlier one.
+        retryTask?.cancel()
+        retryTask = nil
         for attempt in 1...maxStartRetries {
             guard acceptsRecordingOperation(operation) else { return }
             do {
@@ -210,31 +214,18 @@ final class RecordingViewModel {
         }
     }
 
-    /// Backoff schedule (seconds). Permanent but sparse — no cap on attempts,
-    /// just sparser cadence so we don't burn battery / iOS scheduling budget.
-    /// Index 0..6, then stays at 1800 (30 min) forever.
-    private static let retryBackoffSeconds: [Int] = [10, 30, 60, 120, 300, 900, 1800]
-
-    private func backoffDelay(attempt: Int) -> Int {
-        let i = min(attempt, Self.retryBackoffSeconds.count - 1)
-        return Self.retryBackoffSeconds[i]
-    }
-
     private func scheduleBackgroundRetry(modelContainer: ModelContainer) {
         retryTask?.cancel()
+        let ladder = RecordingRetryLadder()
+        retryLadder = ladder
         retryTask = Task { [weak self] in
             var attempt = 0
-            var intLaneAttempt = 0   // long-backoff lane for !int (cannotInterruptOthers)
             while !Task.isCancelled {
-                // Choose backoff: !int gets longer waits, normal failures get standard ladder
-                let delaySec = intLaneAttempt > 0
-                    ? self?.backoffDelay(attempt: intLaneAttempt + 1) ?? 60
-                    : self?.backoffDelay(attempt: attempt) ?? 30
-                try? await Task.sleep(for: .seconds(delaySec))
+                let delaySec = await ladder.waitForNextAttempt()
                 guard let self, !Task.isCancelled else { return }
                 guard self.engine?.state == .idle else { return } // recovered
                 attempt += 1
-                let lane = intLaneAttempt > 0 ? "intLane=\(intLaneAttempt)" : "normal"
+                let lane = ladder.refusals > 0 ? "intLane=\(ladder.refusals)" : "normal"
                 ActivityLogger.shared.log(.state, "Background retry #\(attempt) (delay=\(delaySec)s, \(lane))")
                 self.engine?.stop()   // intentional: false — keepalive stays alive
                 self.engine = nil
@@ -242,6 +233,7 @@ final class RecordingViewModel {
                 self.engine?.setModelContainer(modelContainer)
                 do {
                     try await self.engine?.start()
+                    guard !Task.isCancelled else { return }
                     self.errorMessage = nil
                     ActivityLogger.shared.log(.state, "Background retry #\(attempt) SUCCESS")
                     if !UploadManager.shared.isUploading {
@@ -255,11 +247,10 @@ final class RecordingViewModel {
                 } catch {
                     let desc = "\(error.audioDiagnostic) \(AudioSessionSnapshot.describe())"
                     let isIntConflict = AudioSessionManager.isActivationRefused(error)
+                    ladder.noteFailure(refused: isIntConflict)
                     if isIntConflict {
-                        intLaneAttempt += 1
-                        ActivityLogger.shared.log(.error, "Background retry #\(attempt) failed: !int (cannotInterruptOthers) — long backoff lane=\(intLaneAttempt)")
+                        ActivityLogger.shared.log(.error, "Background retry #\(attempt) failed: !int (cannotInterruptOthers) — long backoff lane=\(ladder.refusals)")
                     } else {
-                        intLaneAttempt = 0   // exit lane on non-!int failure
                         ActivityLogger.shared.log(.error, "Background retry #\(attempt) failed: \(desc)")
                     }
                 }
@@ -268,8 +259,10 @@ final class RecordingViewModel {
     }
 
     /// Foreground nudge: ask the engine to recover now from whatever it could not recover
-    /// from in the background (no-ops while it is capturing normally).
+    /// from in the background (no-ops while it is capturing normally). When the engine never
+    /// started, the retry loop owns the lane: end its wait instead of starting a second one.
     func recoverOnForeground() {
+        retryLadder?.appOpened()
         engine?.recoverOnForeground()
     }
 
