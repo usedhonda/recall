@@ -254,6 +254,10 @@ send condition for newly accepted fixes. The first accepted fix after departure 
 immediately; cached, duplicate and future fixes are not new fixes. Distance-driven sends
 may still be earlier. Cached heartbeats do not substitute for fresh fixes during the window.
 Any Wi-Fi rejoin, location OFF, authorization loss or expiry restores the normal policy.
+
+Location OFF also forgets the last position (`LocationManager.forgetPosition`), and a fix that
+was already on its way is ignored. Audio uploads, glasses photos and Wi-Fi events attach that
+position, so without this they kept carrying it until the process ended.
 The window is memory-only and does not survive a process restart. Fast cadence alone does
 not end it (30 seconds is slower than the temporary 10 seconds). Existing FG100/BG200-meter
 acceptance, server-side departure confirmation, all data-policy gates and other streams

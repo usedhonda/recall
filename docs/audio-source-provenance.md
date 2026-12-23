@@ -21,7 +21,7 @@ versioned adapter contract explicitly defines a conversion.
 | `timezone` | Current timezone at upload attempt | Not necessarily recording-time timezone |
 | `language` | Fixed ASR hint `ja` | Processing instruction |
 | `reaction_mode` | Current settings at upload attempt | Mutable processing command |
-| `latitude`, `longitude`, `location_accuracy` | Current location at upload attempt | Not necessarily recording-time position; changes across retries |
+| `latitude`, `longitude`, `location_accuracy` | Current location at upload attempt; absent while Location is OFF | Not necessarily recording-time position; changes across retries |
 
 The current multipart wire does not include `AudioChunk.id`, `duration`, or a
 capture-end field. The persisted UUID is available for a future immutable source

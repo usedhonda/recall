@@ -301,7 +301,18 @@ final class LocationManager: NSObject {
         continuousUpdatesRunning = false
         locationManager.stopMonitoringSignificantLocationChanges()
         stopAllRegions()
+        forgetPosition()
         ActivityLogger.shared.log(.location, "Location updates stopped")
+    }
+
+    /// An OFF stream has no position. Audio uploads, glasses photos and Wi-Fi events read the
+    /// last one, and used to go on carrying it until the process ended.
+    private func forgetPosition() {
+        currentLocation = nil
+        lastGoodLocation = nil
+        lastGoodFixId = nil
+        lastGoodFixKey = nil
+        jumpRejectStreak = 0
     }
 
     func refreshRegions() {
@@ -310,6 +321,10 @@ final class LocationManager: NSObject {
     }
 
     private func handleLocationUpdate(_ location: CLLocation) async {
+        // A fix already on its way when the stream was switched off must not bring the
+        // position back. The saved switch decides, not `isEnabled`: after a background
+        // relaunch the first fix can arrive before `restoreSettings()` has run.
+        guard AppSettings.shared.locationEnabled else { return }
         currentLocation = location
         lastFixArrivalAt = Date()
 
