@@ -6,8 +6,12 @@
 - Scope: `HubRawStream`, `HubDurableOutbox`, `LocationManager`, `RecordingViewModel`,
   `SmartRingStore`; pull requests #13, #17 and #18.
 - Explicitly out: pull requests #11, #15, #16 and #20; the `openclaw-plugin/` copy; the bound on
-  ring capture files; the 2,329 retained recordings (269.5 MB) the server has no receipt for (owner
-  decision open, untouched); recording coordinates taken at upload time instead of capture time.
+  ring capture files; recording coordinates taken at upload time instead of capture time.
+- Retained recordings: the owner had the 2,329 files (269.5 MB, up to 2026-11-12) without a server
+  receipt deleted on 2026-12-23. A local one-time build removed exactly the listed names and sizes
+  (0 skipped, 0 failed, 0 left), then the published build went back on. Do not use `devicectl device
+  copy to --remove-existing-content` for this: in a rehearsal it emptied the whole domain, not only
+  the destination folder.
 - Status: deployed to the owner's phone 2026-12-23 20:32 JST; open: recording on that build, and days of
   background running without a new crash report
 
