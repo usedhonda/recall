@@ -21,6 +21,25 @@ final class DurableOffAndChannelAckTests: XCTestCase {
         }
     }
 
+    /// Earlier builds ignored the glasses switch at launch, so the owner saw ON over a stored
+    /// OFF. The update that honors the switch must not turn the stream off by itself.
+    func testAnUnheededGlassesOffIsDroppedAndTheOwnersOwnOffStays() throws {
+        let suiteName = "glasses-switch-test-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let key = "glassesAutoImportEnabled"
+        defaults.set(false, forKey: key)
+        AppSettings.dropUnheededGlassesOff(defaults: defaults)
+        XCTAssertTrue(AppSettings.storedStreamEnabled(forKey: key, defaults: defaults))
+
+        // The top screen accepts taps before the launch gets to the drop.
+        defaults.set(false, forKey: key)
+        AppSettings.setGlassesAutoImport(true, defaults: defaults)
+        AppSettings.setGlassesAutoImport(false, defaults: defaults)
+        AppSettings.dropUnheededGlassesOff(defaults: defaults)
+        XCTAssertFalse(AppSettings.storedStreamEnabled(forKey: key, defaults: defaults), "the owner's own OFF")
+    }
+
     func testDeploymentLaunchKeepsAStoredStopThroughTheActivationCallback() {
         let key = LaunchContext.preserveOffEnvironmentKey
         func background(_ state: UIApplication.State, _ env: [String: String], stop: Bool) -> Bool {

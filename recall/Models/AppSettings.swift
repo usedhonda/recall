@@ -288,7 +288,24 @@ final class AppSettings {
             if UserDefaults.standard.object(forKey: "glassesAutoImportEnabled") == nil { return true }
             return UserDefaults.standard.bool(forKey: "glassesAutoImportEnabled")
         }
-        set { UserDefaults.standard.set(newValue, forKey: "glassesAutoImportEnabled") }
+        set { Self.setGlassesAutoImport(newValue) }
+    }
+
+    /// Set together with every value of the switch written since launches honor it.
+    private static let glassesSwitchHonoredKey = "glassesSwitchHonored"
+
+    static func setGlassesAutoImport(_ on: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(on, forKey: "glassesAutoImportEnabled")
+        defaults.set(true, forKey: glassesSwitchHonoredKey)
+    }
+
+    /// Builds up to 2026-12 started the glasses receiver at every launch whatever this switch
+    /// said, so an OFF they left stored is not what the top screen has been showing. It is
+    /// dropped; an OFF set since then carries the mark and stays, whenever this runs.
+    static func dropUnheededGlassesOff(defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: "glassesAutoImportEnabled") != nil,
+              !defaults.bool(forKey: glassesSwitchHonoredKey) else { return }
+        defaults.removeObject(forKey: "glassesAutoImportEnabled")
     }
 
     var nowPlayingEnabled: Bool {

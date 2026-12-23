@@ -146,6 +146,7 @@ struct RecallApp: App {
         // Glasses handoff follows the same saved switch as the top-screen toggle.
         // Retained media still drains independently of whether new capture is enabled.
         TelemetryService.shared.glassesHandoffReceiver.setModelContainer(sharedModelContainer)
+        AppSettings.dropUnheededGlassesOff()
         if AppSettings.shared.glassesAutoImportEnabled {
             TelemetryService.shared.glassesHandoffReceiver.start()
         }
