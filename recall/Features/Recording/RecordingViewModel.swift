@@ -267,10 +267,10 @@ final class RecordingViewModel {
         }
     }
 
-    /// Foreground/route nudge — ask the engine to retry a blocked background
-    /// activation now (no-ops unless the engine is actually blocked).
-    func resumeIfActivationBlocked() {
-        engine?.resumeWhenActivatable(reason: "foreground")
+    /// Foreground nudge: ask the engine to recover now from whatever it could not recover
+    /// from in the background (no-ops while it is capturing normally).
+    func recoverOnForeground() {
+        engine?.recoverOnForeground()
     }
 
     /// Upper-level health monitor — independent of engine's internal watchdog.

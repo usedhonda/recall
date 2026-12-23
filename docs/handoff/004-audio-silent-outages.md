@@ -106,3 +106,49 @@ Fix `57e5415`: `AudioSessionManager.activationRefusal` classifies `!int` and `!p
 (media-server fault) is still treated as an engine fault. Not yet observed live: it needs the
 next real interruption. The owner decided against a local notification; the cause stays
 readable in the device log (reason, foreground/background, route) and in the hourly status.
+
+## 2026-12-23: the recovery itself was ending the recording
+
+Recording was off for more than four days (since 12-18 15:44Z) and for about 82 hours from
+12-14 11:28Z. Neither was an engine fault. All activity logs still on disk (2026-10-09 to
+2026-12-23) show the same rule:
+
+- **iOS refuses every activation the app forces on its own in the background.** Watchdog
+  retries: 0 of 886. Route-change retries: 0 of 20. Restarts: 0 of 11. Forced resumes of a
+  stuck pause: 0 of 7.
+- **An interruption left alone comes back.** Every interruption of a live engine whose "ended"
+  notice arrived resumed on the first attempt while in the background: six short ones (1 to
+  16 s) and three long ones (2, 18 and 67 minutes).
+
+Two of our own actions turned a pause into an outage:
+
+1. **Zombie restart.** While another app uses the microphone iOS keeps our engine running and
+   feeds it zeros. After 30 s the watchdog restarted the engine, and the restart was refused:
+   4 of 4. One 20-second spell that stayed under the limit healed by itself.
+2. **Touching the session during an interruption.** About 10 s in, the watchdog resumed the
+   silent keep-alive player. When that succeeded (`ka=true`), "ended" never arrived for that
+   interruption and iOS refused the microphone from then on: 4 of 4. In the three long ones iOS
+   refused the player as well (`ka=false`), "ended" arrived, and recording came back: 3 of 3.
+   Reading: playing re-activates the session, so iOS takes the interruption for over. **This is
+   a correlation, not proof:** the split coincides with the refusal code (`!int` against
+   `!pri`), so the kind of interrupter could explain it too. Unproven until seen live.
+
+Fix: `AudioRecoveryPolicy`. In the background a muted engine is held, and an open interruption
+is left alone, keep-alive included. The old recovery still applies in the foreground, and
+opening the app settles either case at once. The server is told `blocked:inputMuted` while the
+engine is held, and `blocked:interruptionNotEnded` once an interruption has been open for 10
+minutes, so neither can pass for listening or for a call in progress.
+
+What to look for in the log: `Input muted — holding the engine`, then `Input mute over after
+Ns — input returned by itself`; and `Interruption — pausing`, then no `Keep-alive resumed`
+before `Interruption notice: ended` and `Resumed after interruption`.
+
+The fix for the interruption has worked when, after a background `Interruption — pausing`, the
+`WD paused` lines keep coming about every 10 s and `ended` and `Resumed` follow. If "ended"
+never comes, the reading above is wrong for that interrupter; the outage is then no longer than
+before, and is reported as `blocked:interruptionNotEnded`. Waiting without the player does not
+suspend the app while location is on: from 12-19 to 12-23 it ran with no audio at all and never
+went more than 313 s without a log line.
+
+Not covered: an engine that stops by itself in the background (one case, 10-12 05:20Z, two
+seconds after a resume), and a background relaunch by iOS. Both still need the app to be opened.

@@ -35,6 +35,29 @@ final class AudioStateSignalTests: XCTestCase {
         )
     }
 
+    func testAMutedInputIsNotReportedAsListening() {
+        for engine in [AudioStateSignal.Engine.listening, .recording] {
+            let state = AudioStateSignal.describe(
+                toggleOn: true, engine: engine, blockReason: nil, inputMuted: true)
+            XCTAssertEqual(state, "blocked:inputMuted")
+            XCTAssertEqual(AudioStateSignal.healthClass(of: state), "blocked:inputMuted")
+        }
+        XCTAssertEqual(
+            AudioStateSignal.describe(toggleOn: false, engine: .listening, blockReason: nil, inputMuted: true),
+            "stopped:user")
+    }
+
+    func testAnInterruptionThatNeverEndedGetsANameTheServerAlarmsOn() {
+        XCTAssertEqual(
+            AudioStateSignal.describe(
+                toggleOn: true, engine: .paused, blockReason: nil, interruptionOverdue: true),
+            "blocked:interruptionNotEnded")
+        XCTAssertEqual(
+            AudioStateSignal.describe(
+                toggleOn: true, engine: .paused, blockReason: "insufficientPriority", interruptionOverdue: true),
+            "blocked:insufficientPriority")
+    }
+
     func testListeningAndRecordingAreOneHealthClass() {
         // Otherwise every sentence would send a message.
         XCTAssertEqual(AudioStateSignal.healthClass(of: "listening"), "capturing")

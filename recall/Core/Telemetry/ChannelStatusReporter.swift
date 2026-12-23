@@ -197,7 +197,9 @@ final class ChannelStatusReporter {
             toggleOn: AudioStateSignal.toggleOn(
                 isRecordingFlag: rec.isRecording, ownerStopped: rec.userStopIntent, engine: engineState),
             engine: engineState,
-            blockReason: engine?.activationBlockReason
+            blockReason: engine?.activationBlockReason,
+            inputMuted: engine?.isInputMuted ?? false,
+            interruptionOverdue: engine?.isInterruptionOverdue ?? false
         )
         let healthClass = AudioStateSignal.healthClass(of: state)
 

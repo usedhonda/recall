@@ -131,6 +131,18 @@ final class AudioRecordingEngine {
 
     private var zombieSilenceCount: Int = 0
     private var engineStartTime: Date = .distantPast
+
+    /// Since when the engine has been held although its input is muted (see
+    /// `AudioRecoveryPolicy`), nil when it is not. Read by the audio state signal.
+    private var inputMutedSince: Date?
+    var isInputMuted: Bool { inputMutedSince != nil }
+
+    /// Since when an interruption reported by iOS has been open, nil once iOS reported its
+    /// end or capture runs again.
+    private var interruptionBeganAt: Date?
+    var isInterruptionOverdue: Bool {
+        AudioRecoveryPolicy.isInterruptionOverdue(since: interruptionBeganAt, now: Date())
+    }
     private(set) var userStopped: Bool = false
 
     // MARK: - Restart Failure Tracking
@@ -313,8 +325,7 @@ final class AudioRecordingEngine {
         try audioEngine.start()
 
         state = .listening
-        engineStartTime = Date()
-        zombieSilenceCount = 0
+        noteCaptureRunning()
         lastInputPortUID = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
         logger.info("Recording engine started, listening for voice")
         activity.log(.state, "Engine started — Listening (\(Int(hwSampleRate))Hz, buf=\(tapBufferSize))")
@@ -340,6 +351,8 @@ final class AudioRecordingEngine {
         resumeRetryTask?.cancel()
         resumeRetryTask = nil
         stopCaptureAndFinalize()
+        endInputMute(outcome: "engine stopped")
+        interruptionBeganAt = nil
         state = .idle
         currentRMS = 0
         vadProbability = 0
@@ -467,14 +480,23 @@ final class AudioRecordingEngine {
                         let recentRMS = RMSCalculator.rms(of: recentSamples)
                         if recentRMS < 0.0001 {
                             self.zombieSilenceCount += 1
-                            if self.zombieSilenceCount >= 3 { // 30s continuous zero data
+                            switch AudioRecoveryPolicy.mutedInput(
+                                silentCycles: self.zombieSilenceCount,
+                                appActive: ConnectivityMonitor.shared.isAppActive) {
+                            case .none:
+                                break
+                            case .hold:
+                                self.beginInputMute()
+                            case .restart:
                                 self.activity.log(.error, "Watchdog: zombie engine (RMS~0 for \(self.zombieSilenceCount * 10)s) — force restart")
                                 self.zombieSilenceCount = 0
+                                self.endInputMute(outcome: "restarting in the foreground")
                                 self.restartEngine()
                                 continue
                             }
                         } else {
                             self.zombieSilenceCount = 0
+                            self.endInputMute(outcome: "input returned by itself")
                         }
                     }
 
@@ -489,16 +511,19 @@ final class AudioRecordingEngine {
                     self.restartEngine()
 
                 case .paused:
-                    // Keep the silent keepalive warm so the session doesn't go cold
-                    // while blocked — a warm session makes the next activation a
-                    // refresh rather than a rejected cold start.
-                    BackgroundKeepAlive.shared.resumePlayback()
-                    if self.activationBlocked {
-                        // Blocked on -50: try a single gated activation each cycle
+                    switch self.pausedAction {
+                    case .waitForInterruptionEnd:
+                        // Neither the keep-alive nor the engine may touch the session until
+                        // iOS ends the interruption, or that end never comes.
+                        break
+                    case .retryBlocked:
+                        // Keep the silent keepalive warm so the session doesn't go cold
+                        // while blocked, and try a single gated activation each cycle
                         // (10s cadence = sparse, not a storm) until a trigger lands.
+                        BackgroundKeepAlive.shared.resumePlayback()
                         self.resumeWhenActivatable(reason: "watchdog")
-                    } else {
-                        // Stuck in paused (interruption never ended?) — force resume
+                    case .forceResume:
+                        BackgroundKeepAlive.shared.resumePlayback()
                         self.logger.warning("Watchdog: engine stuck in paused, force-resuming")
                         self.activity.log(.error, "Watchdog: stuck paused — force-resuming")
                         self.resumeAfterInterruption()
@@ -1053,6 +1078,8 @@ final class AudioRecordingEngine {
         activity.log(.error, "Media services reset — engine invalid, escalating to full recreate")
 
         stopCaptureAndFinalize()
+        endInputMute(outcome: "media services reset")
+        interruptionBeganAt = nil
 
         // Discard the invalidated keep-alive player so the recreate path builds
         // a fresh one instead of trusting a stale isPlaying from a dead instance.
@@ -1072,16 +1099,20 @@ final class AudioRecordingEngine {
     // MARK: - Interruption Handling
 
     private func handleInterruptionBegan() {
+        guard !userStopped, state != .idle else { return }
+        interruptionBeganAt = Date()
         guard state == .listening || state == .recording else { return }
         logger.info("Handling interruption began, pausing")
         activity.log(.state, "Interruption — pausing (was \(state.rawValue))")
 
         stopCaptureAndFinalize()
+        endInputMute(outcome: "interrupted")
 
         state = .paused
     }
 
     private func handleInterruptionEnded(shouldResume: Bool) {
+        interruptionBeganAt = nil
         guard state == .paused else { return }
 
         if shouldResume {
@@ -1156,9 +1187,7 @@ final class AudioRecordingEngine {
 
             try audioEngine.start()
             state = .listening
-            engineStartTime = Date()
-            zombieSilenceCount = 0
-            clearActivationBlock()
+            noteCaptureRunning()
             startProcessingLoop()
             BackgroundKeepAlive.shared.resumePlayback()
             activity.log(.state, "Resumed after interruption — Listening (attempt \(attempt))")
@@ -1204,7 +1233,8 @@ final class AudioRecordingEngine {
     /// now be activatable (route change, foreground, watchdog). No-ops unless we're
     /// actually blocked, so it can be called liberally without storming.
     func resumeWhenActivatable(reason: String) {
-        guard activationBlocked, state == .paused, !userStopped else { return }
+        guard activationBlocked, state == .paused, !userStopped,
+              pausedAction != .waitForInterruptionEnd else { return }
 
         if reason == "routeChange" || reason == "foreground" {
             resetActivationBackoff()
@@ -1214,6 +1244,53 @@ final class AudioRecordingEngine {
 
         activity.log(.state, "resume trigger (\(reason)) — retrying activation")
         resumeAfterInterruption(attempt: 1)
+    }
+
+    private var pausedAction: AudioRecoveryPolicy.PausedAction {
+        AudioRecoveryPolicy.paused(
+            interruptionOpen: interruptionBeganAt != nil,
+            appActive: ConnectivityMonitor.shared.isAppActive,
+            activationBlocked: activationBlocked)
+    }
+
+    /// The app came to the front: settle at once whatever the background had to leave alone.
+    func recoverOnForeground() {
+        guard !userStopped else { return }
+        switch AudioRecoveryPolicy.foreground(
+            paused: state == .paused, activationBlocked: activationBlocked,
+            interruptionOpen: interruptionBeganAt != nil, inputMuted: isInputMuted) {
+        case .none:
+            break
+        case .retryBlocked:
+            resumeWhenActivatable(reason: "foreground")
+        case .resumeInterrupted:
+            activity.log(.state, "Foreground: interruption still open — resuming")
+            resumeAfterInterruption()
+        case .restartMuted:
+            endInputMute(outcome: "restarting in the foreground")
+            restartEngine()
+        }
+    }
+
+    /// Every path that gets the engine capturing ends here.
+    private func noteCaptureRunning() {
+        engineStartTime = Date()
+        zombieSilenceCount = 0
+        interruptionBeganAt = nil
+        inputMutedSince = nil
+        clearActivationBlock()
+    }
+
+    private func beginInputMute() {
+        guard inputMutedSince == nil else { return }
+        inputMutedSince = Date()
+        activity.log(.state, "Input muted — holding the engine instead of restarting \(AudioSessionSnapshot.describe())")
+    }
+
+    private func endInputMute(outcome: String) {
+        guard let since = inputMutedSince else { return }
+        inputMutedSince = nil
+        activity.log(.state, "Input mute over after \(Int(Date().timeIntervalSince(since)))s — \(outcome)")
     }
 
     private func markActivationBlocked(context: String, error: Error) {
@@ -1294,13 +1371,11 @@ final class AudioRecordingEngine {
             audioEngine.prepare()
             try audioEngine.start()
             state = .listening
-            engineStartTime = Date()
-            zombieSilenceCount = 0
+            noteCaptureRunning()
             startProcessingLoop()
             BackgroundKeepAlive.shared.resumePlayback()
 
             consecutiveRestartFailures = 0
-            clearActivationBlock()
             activity.log(.state, "Engine restarted — Listening (\(Int(hwSampleRate))Hz)")
             activity.log(.state, snapshotAudioState(prefix: "restart done"))
         } catch AudioFormatError.installTapException(let reason) {
@@ -1335,12 +1410,10 @@ final class AudioRecordingEngine {
                 audioEngine.prepare()
                 try audioEngine.start()
                 state = .listening
-                engineStartTime = Date()
-                zombieSilenceCount = 0
+                noteCaptureRunning()
                 startProcessingLoop()
                 BackgroundKeepAlive.shared.resumePlayback()
                 consecutiveRestartFailures = 0
-                clearActivationBlock()
                 activity.log(.state, "Engine restarted (hard) — Listening (\(Int(hwSampleRate))Hz)")
                 activity.log(.state, snapshotAudioState(prefix: "restart done (hard)"))
             } catch AudioFormatError.installTapException(let reason) {

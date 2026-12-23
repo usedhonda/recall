@@ -136,6 +136,9 @@ or a hard-won sharp edge (→ §7).
 
 ## 7. Sharp edges (hard-won; do not rediscover)
 
+- **Never re-activate the audio session in the background to "recover".** iOS refuses it
+  (0 of more than 900 attempts), and every interruption during which the silent keep-alive was
+  played never got its "ended" notice (4 of 4, correlation). Go through `AudioRecoveryPolicy`.
 - **`installTap` throws an uncatchable Obj-C `NSException`** (not a Swift error) on format
   mismatch. Validate the tap format *before* installing; you cannot `try/catch` your way out.
 - **SwiftData `#Predicate` cannot resolve nested enum members.** Store a raw `String`

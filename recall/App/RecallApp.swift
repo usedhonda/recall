@@ -61,8 +61,9 @@ struct RecallApp: App {
                         return
                     }
                     // Foreground is the moment iOS is most likely to grant setActive —
-                    // nudge the engine to retry any background-blocked (-50) activation.
-                    recordingViewModel.resumeIfActivationBlocked()
+                    // nudge the engine to recover from a refused activation, an interruption
+                    // that never ended, or a muted input.
+                    recordingViewModel.recoverOnForeground()
                     Task {
                         await runNormalStartup()
                         // Drain location samples queued while backgrounded.

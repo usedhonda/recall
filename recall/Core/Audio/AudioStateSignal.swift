@@ -35,7 +35,14 @@ enum AudioStateSignal {
     ///     whatever the engine is doing.
     ///   - engine: the engine's state, or `.none` if none exists.
     ///   - blockReason: why iOS is refusing to hand the audio session back, nil when it is not.
-    static func describe(toggleOn: Bool, engine: Engine, blockReason: String?) -> String {
+    ///   - inputMuted: the engine runs but iOS has been delivering only zeros. Nothing is being
+    ///     captured, so it must not read as listening.
+    ///   - interruptionOverdue: iOS never reported the end of the interruption. The server does
+    ///     not alarm on `blocked:interrupted`, so a wait that long needs its own name.
+    static func describe(
+        toggleOn: Bool, engine: Engine, blockReason: String?,
+        inputMuted: Bool = false, interruptionOverdue: Bool = false
+    ) -> String {
         guard toggleOn else { return "stopped:user" }
         switch engine {
         case .none, .idle:
@@ -43,11 +50,11 @@ enum AudioStateSignal {
         case .paused:
             // Paused means iOS took the session. Once a resume has been refused the reason
             // is known; before that it is still an interruption in progress (a call, Siri).
-            return "blocked:" + (blockReason ?? "interrupted")
+            return "blocked:" + (blockReason ?? (interruptionOverdue ? "interruptionNotEnded" : "interrupted"))
         case .listening:
-            return "listening"
+            return inputMuted ? "blocked:inputMuted" : "listening"
         case .recording:
-            return "recording"
+            return inputMuted ? "blocked:inputMuted" : "recording"
         }
     }
 

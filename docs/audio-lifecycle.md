@@ -17,6 +17,13 @@ generation, so a later Audio Stop cannot be undone by an old HFP fallback.
 Resume callers recheck that the lane is still paused after joining teardown;
 only the first successful caller resets the ring and installs a replacement tap.
 
+In the background the lane does not give up what it still holds (`AudioRecoveryPolicy`): iOS
+refuses a forced activation there, and the attempt forfeits the resume it would have allowed. A
+running engine that delivers only zeros is held, not restarted. While an interruption is open
+nothing touches the session, the silent keep-alive player included, until iOS reports its end.
+Both are settled at once when the app comes to the front. Evidence:
+`docs/handoff/004-audio-silent-outages.md` (2026-12-23).
+
 Short-chunk policy is unchanged: at most 0.5 s is discarded, below the configured minimum
 is held pending, and forced pending finalization discards buffers under 3 s. Encoding or
 resampling failures record an explicit audio-original gap; hardware-rate bytes are never

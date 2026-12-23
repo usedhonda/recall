@@ -68,6 +68,8 @@ So the server can tell "intentionally off" from "broken", recall reports channel
   paused) means the switch is on even if the shared `isRecording` mirror is stale (2026-10-14:
   the mirror read false for hours while the engine captured). The hourly repeat keeps a long
   outage from ageing past what the server trusts.
+  Reasons besides the refusal codes: `interrupted` (no alarm), `interruptionNotEnded` (open for
+  10 minutes) and `inputMuted` (the engine runs but iOS delivers only zeros).
   The server alarms when `blocked:*` or `stopped:internal` lasts 10 minutes; `stopped:user`
   is information only, because the owner switches recording off on purpose. Mapping and its
   tests: `AudioStateSignal`.
