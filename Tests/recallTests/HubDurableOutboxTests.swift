@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import SQLite3
 @testable import recall
 
 final class HubDurableOutboxTests: XCTestCase {
@@ -295,6 +296,87 @@ final class HubDurableOutboxTests: XCTestCase {
         XCTAssertEqual(released, 1)
         let retiredClaim = try await box.storedReceipt(externalID: claimed.externalID)
         XCTAssertNil(retiredClaim)
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits)
+    }
+
+    /// The running totals must say exactly what counting the file again says.
+    private func assertTotalsMatchARecount(_ box: HubDurableOutbox, path: URL,
+                                           budgets: [String: HubDurableOutbox.LaneBudget],
+                                           _ step: String = "", line: UInt = #line) async throws {
+        let running = try await box.usage()
+        let recounted = try await HubDurableOutbox(url: path, budgets: budgets).usage()
+        XCTAssertEqual(running, recounted, step, line: line)
+    }
+
+    func testRunningTotalsFollowEveryKindOfChange() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let limits = try budgets(bytes: 40_000, slots: 1_000)
+        let box = try HubDurableOutbox(url: path, budgets: limits)
+        // Counted while empty, so everything below reaches the totals through the changes alone.
+        _ = try await box.usage()
+        let first = try event("first"), second = try event("second")
+        let audio = try event("audio", route: .audioOriginal)
+        for item in [first, second, audio] { try await box.enqueue(item) }
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits, "admitted")
+        let pending = try await box.usage().first { $0.lane == "gps-delivery" }
+        XCTAssertEqual(pending?.pendingCount, 2)
+
+        _ = try await box.leaseNext(lane: "gps-delivery", duration: 60)
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits, "leased")
+        try await box.acknowledge(responseData: response(first), externalID: first.externalID)
+        try await box.acknowledge(responseData: response(audio), externalID: audio.externalID)
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits, "acknowledged")
+        try await box.acknowledge(responseData: response(audio, processingState: "completed"), externalID: audio.externalID)
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits, "a receipt of another length")
+
+        // Refusals roll back; neither the totals nor what they were counted from may move.
+        do { try await box.enqueue(event("second", value: 2)); XCTFail("conflict") }
+        catch { XCTAssertEqual(error as? HubDurableOutbox.Failure, .immutableConflict) }
+        let retained = try await box.retainedBytes(lane: "gps-delivery")
+        try await box.setExternalReservation(lane: "gps-delivery", key: "queue", bytes: 40_000 - retained - 128)
+        do { try await box.enqueue(event("third")); XCTFail("full") }
+        catch { XCTAssertEqual(error as? HubDurableOutbox.Failure, .laneFull) }
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits, "refused")
+        try await box.setExternalReservation(lane: "gps-delivery", key: "queue", bytes: 0)
+        try await box.enqueue(event("third"))
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits, "admitted after a refusal")
+    }
+
+    func testRunningTotalsNoticeAnotherConnection() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let limits = try budgets(slots: 1)
+        let box = try HubDurableOutbox(url: path, budgets: limits)
+        let other = try HubDurableOutbox(url: path, budgets: limits)
+        _ = try await box.usage()
+        _ = try await other.usage()
+        try await other.enqueue(event("one"))
+        do { try await box.enqueue(event("two")); XCTFail("the only slot is taken") }
+        catch { XCTAssertEqual(error as? HubDurableOutbox.Failure, .receiptSlotsFull) }
+        try await assertTotalsMatchARecount(box, path: path, budgets: limits)
+    }
+
+    /// Without the index every lease walks past all retained receipts to reach the first row
+    /// still owed (257,000 of them on the device, 2026-12-23).
+    func testTheNextLeaseIsFoundThroughThePendingIndex() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        try await box.enqueue(event("one"))
+        _ = try await box.leaseNext(lane: "gps-delivery", duration: 60)
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var plan: OpaquePointer?
+        let sql = "EXPLAIN QUERY PLAN " + HubDurableOutbox.nextLeaseSQL(order: "rowid")
+        XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &plan, nil), SQLITE_OK)
+        defer { sqlite3_finalize(plan) }
+        var steps: [String] = []
+        while sqlite3_step(plan) == SQLITE_ROW { steps.append(String(cString: sqlite3_column_text(plan, 3))) }
+        XCTAssertEqual(steps.count, 1, "no separate sort: \(steps)")
+        XCTAssertTrue(steps.first?.contains("hub_outbox_pending_v1") == true, "\(steps)")
     }
 
     func testOriginalReservationIsIndependentLaneBudget() async throws {

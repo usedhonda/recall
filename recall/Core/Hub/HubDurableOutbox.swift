@@ -39,6 +39,9 @@ actor HubDurableOutbox {
     private let budgets: [String: LaneBudget]
     private var gpsReceiptClaims: [UUID: UUID] = [:]
     private var preferFreshGPS = true
+    /// `PRAGMA data_version` the lane totals were counted at; nil until they are first needed.
+    private var totalsVersion: Int64?
+    private var pendingIndexRequested = false
 
     init(url: URL, budgets: [String: LaneBudget]) throws {
         guard !budgets.isEmpty, budgets.keys.allSatisfy({ !$0.isEmpty }) else { throw Failure.invalidBudget }
@@ -54,6 +57,7 @@ actor HubDurableOutbox {
         do {
             sqlite3_busy_timeout(db, 1_000)
             try execute("PRAGMA synchronous=FULL")
+            try execute("PRAGMA temp_store=MEMORY")
             try execute("CREATE TABLE IF NOT EXISTS hub_outbox_v1 (id TEXT PRIMARY KEY, lane TEXT NOT NULL, body BLOB, body_hash TEXT NOT NULL, original_hash TEXT NOT NULL, original_bytes INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0, receipt BLOB, processing_receipt BLOB)")
             try execute("CREATE TABLE IF NOT EXISTS hub_reservations_v1 (lane TEXT NOT NULL, reservation_key TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(lane,reservation_key))")
             try migrateProcessingReceiptColumn()
@@ -77,6 +81,9 @@ actor HubDurableOutbox {
               envelope.encodedJSON.count <= HubProducerContract.maximumEncodedJSONBytes,
               envelope.originalByteLength >= 0 else { throw Failure.invalidEnvelope }
         let hash = Self.digest(envelope.encodedJSON)
+        // Not final when it fails: an event that is already stored needs no totals, and a new
+        // one asks for them again below, where the failure is reported.
+        try? refreshTotals()
         try transaction {
             if let existing = try row(envelope.externalID) {
                 guard existing.lane == lane, existing.bodyHash == hash,
@@ -86,21 +93,18 @@ actor HubDurableOutbox {
             }
             // Reserve one SQLite page per retained identity/receipt in addition
             // to actual JSON bytes. ACK cannot consume an unreserved receipt slot.
-            let used = try scalar("SELECT COALESCE(SUM(\(Self.retainedCostSQL)),0) FROM hub_outbox_v1 WHERE lane=?", [.text(lane)])
+            let totals = try totals(lane)
             let reservations = try scalar("SELECT COALESCE(SUM(bytes),0) FROM hub_reservations_v1 WHERE lane=?", [.text(lane)])
-            let pending = try scalar("SELECT COUNT(*) FROM hub_outbox_v1 WHERE lane=? AND state!=2", [.text(lane)])
-            let reserved = try scalar("SELECT COUNT(*) FROM hub_outbox_v1 WHERE lane=?", [.text(lane)])
             let bytes = Int64(envelope.encodedJSON.count) + 4096
             let originalBytes = Int64(envelope.originalByteLength)
-            let usedOriginal = try scalar("SELECT COALESCE(SUM(CASE WHEN state!=2 THEN original_bytes ELSE 0 END),0) FROM hub_outbox_v1 WHERE lane=?", [.text(lane)])
             guard externalOriginalBytes >= 0, externalOriginalBytes <= budget.maxBytes,
                   bytes <= budget.maxBytes - externalOriginalBytes,
                   reservations <= budget.maxBytes - externalOriginalBytes - bytes,
-                  used <= budget.maxBytes - externalOriginalBytes - bytes - reservations,
+                  totals.retainedCost <= budget.maxBytes - externalOriginalBytes - bytes - reservations,
                   originalBytes <= budget.maxOriginalBytes,
-                  usedOriginal <= budget.maxOriginalBytes - originalBytes,
-                  pending < budget.maxItems else { throw Failure.laneFull }
-            guard reserved < budget.maxTombstones else { throw Failure.receiptSlotsFull }
+                  totals.pendingOriginalBytes <= budget.maxOriginalBytes - originalBytes,
+                  totals.pendingCount < budget.maxItems else { throw Failure.laneFull }
+            guard totals.count < budget.maxTombstones else { throw Failure.receiptSlotsFull }
             try execute("INSERT INTO hub_outbox_v1(id,lane,body,body_hash,original_hash,original_bytes) VALUES(?,?,?,?,?,?)",
                 [.text(envelope.externalID), .text(lane), .blob(envelope.encodedJSON), .text(hash),
                  .text(envelope.originalSHA256 ?? ""), .int(Int64(envelope.originalByteLength))])
@@ -117,14 +121,127 @@ actor HubDurableOutbox {
     /// 32 MiB lane at ~8,192 rows (2026-10-11), rejecting every new position while nothing was
     /// actually near the disk limit. No receipt, identity or history is removed. This is
     /// byte accounting for the lane budget, not a guarantee about free disk space.
-    private static let retainedCostSQL = """
-        CASE WHEN state=2 AND body IS NULL THEN MIN(4096,
-            COALESCE(length(CAST(id AS BLOB)),0) + COALESCE(length(CAST(lane AS BLOB)),0)
-            + COALESCE(length(CAST(body_hash AS BLOB)),0) + COALESCE(length(CAST(original_hash AS BLOB)),0)
-            + COALESCE(length(CAST(receipt AS BLOB)),0) + COALESCE(length(CAST(processing_receipt AS BLOB)),0)
-            + 128)
-        ELSE COALESCE(length(body),0) + 4096 END
+    private static let retainedCostSQL = retainedCostSQL("")
+
+    /// `row` qualifies the columns: empty in a query, `NEW.` or `OLD.` in a trigger.
+    private static func retainedCostSQL(_ row: String) -> String {
         """
+        CASE WHEN \(row)state=2 AND \(row)body IS NULL THEN MIN(4096,
+            COALESCE(length(CAST(\(row)id AS BLOB)),0) + COALESCE(length(CAST(\(row)lane AS BLOB)),0)
+            + COALESCE(length(CAST(\(row)body_hash AS BLOB)),0) + COALESCE(length(CAST(\(row)original_hash AS BLOB)),0)
+            + COALESCE(length(CAST(\(row)receipt AS BLOB)),0) + COALESCE(length(CAST(\(row)processing_receipt AS BLOB)),0)
+            + 128)
+        ELSE COALESCE(length(\(row)body),0) + 4096 END
+        """
+    }
+
+    // MARK: - Lane totals
+
+    /// What admission and the usage report need to know about one lane.
+    ///
+    /// Summing the table for each figure read it from end to end every time. With 257,000
+    /// retained receipts (403 MB, 2026-12-23) that was four passes for every admission and 28
+    /// for every usage report, twice a minute. The totals are counted once per process, then
+    /// kept current by triggers on this connection inside the same transaction as the row they
+    /// describe, so a rollback takes both back. They live in this connection's temporary
+    /// schema: nothing is added to the file, and an older build reads it unchanged.
+    private struct LaneTotals {
+        var pendingCount: Int64 = 0
+        var pendingCost: Int64 = 0
+        var pendingBodyBytes: Int64 = 0
+        var pendingOriginalBytes: Int64 = 0
+        var acknowledgedCount: Int64 = 0
+        var acknowledgedCost: Int64 = 0
+        /// When the Hub last answered. It stays when that receipt is reclaimed.
+        var lastAcknowledgedAt: Double?
+
+        var count: Int64 { pendingCount + acknowledgedCount }
+        var retainedCost: Int64 { pendingCost + acknowledgedCost }
+    }
+
+    private static let totalsColumns = """
+        lane, pending_count, pending_cost, pending_body, pending_original, acked_count, acked_cost, last_acked_at
+        """
+
+    /// One row's share of its lane, in `totalsColumns` order.
+    private static func totalsShareSQL(_ row: String, sign: String) -> String {
+        """
+        \(row)lane, \(sign)(\(row)state!=2),
+        \(sign)(CASE WHEN \(row)state!=2 THEN \(retainedCostSQL(row)) ELSE 0 END),
+        \(sign)COALESCE(length(\(row)body),0),
+        \(sign)(CASE WHEN \(row)state!=2 THEN \(row)original_bytes ELSE 0 END),
+        \(sign)(\(row)state=2),
+        \(sign)(CASE WHEN \(row)state=2 THEN \(retainedCostSQL(row)) ELSE 0 END),
+        CASE WHEN \(row)state=2 THEN \(row)acked_at END
+        """
+    }
+
+    private static let addToTotalsSQL = """
+        ON CONFLICT(lane) DO UPDATE SET
+            pending_count=pending_count+excluded.pending_count, pending_cost=pending_cost+excluded.pending_cost,
+            pending_body=pending_body+excluded.pending_body,
+            pending_original=pending_original+excluded.pending_original,
+            acked_count=acked_count+excluded.acked_count, acked_cost=acked_cost+excluded.acked_cost,
+            last_acked_at=MAX(COALESCE(last_acked_at,excluded.last_acked_at),
+                              COALESCE(excluded.last_acked_at,last_acked_at))
+        """
+
+    /// Counts the table when this connection has no totals yet, or when another connection has
+    /// written since. Call it before `transaction` as well: a refused admission rolls back, and
+    /// must not take a fresh count with it.
+    private func refreshTotals() throws {
+        let version = try scalar("PRAGMA data_version", [])
+        guard version != totalsVersion else { return }
+        try execute("""
+            CREATE TEMP TABLE IF NOT EXISTS hub_lane_totals (lane TEXT PRIMARY KEY,
+                pending_count INTEGER NOT NULL, pending_cost INTEGER NOT NULL, pending_body INTEGER NOT NULL,
+                pending_original INTEGER NOT NULL, acked_count INTEGER NOT NULL, acked_cost INTEGER NOT NULL,
+                last_acked_at REAL) WITHOUT ROWID
+            """)
+        let add = "INSERT INTO hub_lane_totals(\(Self.totalsColumns)) VALUES(\(Self.totalsShareSQL("NEW.", sign: "+"))) \(Self.addToTotalsSQL);"
+        let take = "INSERT INTO hub_lane_totals(\(Self.totalsColumns)) VALUES(\(Self.totalsShareSQL("OLD.", sign: "-"))) \(Self.addToTotalsSQL);"
+        try execute("CREATE TEMP TRIGGER IF NOT EXISTS hub_totals_insert AFTER INSERT ON main.hub_outbox_v1 BEGIN \(add) END")
+        try execute("CREATE TEMP TRIGGER IF NOT EXISTS hub_totals_update AFTER UPDATE ON main.hub_outbox_v1 BEGIN \(take) \(add) END")
+        try execute("CREATE TEMP TRIGGER IF NOT EXISTS hub_totals_delete AFTER DELETE ON main.hub_outbox_v1 BEGIN \(take) END")
+        try execute("DELETE FROM temp.hub_lane_totals")
+        // Row by row into the totals: GROUP BY would first copy every body and receipt to a sorter.
+        try execute("""
+            INSERT INTO temp.hub_lane_totals(\(Self.totalsColumns))
+            SELECT \(Self.totalsShareSQL("", sign: "+")) FROM main.hub_outbox_v1 WHERE true \(Self.addToTotalsSQL)
+            """)
+        totalsVersion = version
+    }
+
+    private func totals(_ lane: String) throws -> LaneTotals {
+        try refreshTotals()
+        let statement = try prepare("SELECT \(Self.totalsColumns) FROM temp.hub_lane_totals WHERE lane=?", [.text(lane)])
+        defer { sqlite3_finalize(statement) }
+        guard try step(statement) == SQLITE_ROW else { return LaneTotals() }
+        return LaneTotals(
+            pendingCount: sqlite3_column_int64(statement, 1), pendingCost: sqlite3_column_int64(statement, 2),
+            pendingBodyBytes: sqlite3_column_int64(statement, 3),
+            pendingOriginalBytes: sqlite3_column_int64(statement, 4),
+            acknowledgedCount: sqlite3_column_int64(statement, 5),
+            acknowledgedCost: sqlite3_column_int64(statement, 6),
+            lastAcknowledgedAt: sqlite3_column_type(statement, 7) == SQLITE_NULL
+                ? nil : sqlite3_column_double(statement, 7))
+    }
+
+    /// Covers only rows still owed to the Hub, so finding the next one does not walk past every
+    /// receipt. Built on first use, not in `init`: the first build reads the whole table and
+    /// `init` runs on the main actor. Leasing works without it, so a build refused by a full
+    /// disk must not stop the delivery that frees space.
+    private func requestPendingIndex() {
+        guard !pendingIndexRequested else { return }
+        pendingIndexRequested = true
+        try? execute("CREATE INDEX IF NOT EXISTS hub_outbox_pending_v1 ON hub_outbox_v1(lane) WHERE state!=2")
+    }
+
+    /// `state!=2` repeats the condition of `hub_outbox_pending_v1`: SQLite uses a partial index
+    /// only when the query states it.
+    static func nextLeaseSQL(order: String) -> String {
+        "SELECT id FROM hub_outbox_v1 WHERE lane=? AND state!=2 AND (state=0 OR (state=1 AND lease_until<=?)) ORDER BY \(order) LIMIT 1"
+    }
 
     static func lane(for route: HubRecallRoute) -> String {
         switch route {
@@ -149,6 +266,7 @@ actor HubDurableOutbox {
         let start = now.timeIntervalSince1970
         let end = start + duration
         guard start.isFinite, duration.isFinite, duration > 0, end.isFinite else { throw Failure.invalidLease }
+        requestPendingIndex()
         return try transaction {
             let isGPS = lane == self.lane(for: .gpsDelivery)
             // Alternate live source-time priority with historical FIFO. Recovery
@@ -156,8 +274,7 @@ actor HubDurableOutbox {
             let order = isGPS && preferFreshGPS
                 ? "julianday(CASE WHEN json_valid(CAST(body AS TEXT)) THEN json_extract(CAST(body AS TEXT),'$.occurred_at') END) DESC, rowid"
                 : "rowid"
-            let statement = try prepare("SELECT id FROM hub_outbox_v1 WHERE lane=? AND (state=0 OR (state=1 AND lease_until<=?)) ORDER BY \(order) LIMIT 1",
-                                        [.text(lane), .double(start)])
+            let statement = try prepare(Self.nextLeaseSQL(order: order), [.text(lane), .double(start)])
             defer { sqlite3_finalize(statement) }
             guard try step(statement) == SQLITE_ROW else { return nil }
             let id = try textColumn(statement, 0)
@@ -251,18 +368,13 @@ actor HubDurableOutbox {
 
     func usage() throws -> [LaneUsage] {
         try budgets.keys.sorted().map { lane in
-            let key: [Binding] = [.text(lane)]
-            let pendingCount = try scalar("SELECT COUNT(*) FROM hub_outbox_v1 WHERE lane=? AND state!=2", key)
-            let pendingBytes = try scalar("SELECT COALESCE(SUM(\(Self.retainedCostSQL)),0) FROM hub_outbox_v1 WHERE lane=? AND state!=2", key)
-            let ackCount = try scalar("SELECT COUNT(*) FROM hub_outbox_v1 WHERE lane=? AND state=2", key)
-            let ackBytes = try scalar("SELECT COALESCE(SUM(\(Self.retainedCostSQL)),0) FROM hub_outbox_v1 WHERE lane=? AND state=2", key)
-            let reserved = try scalar("SELECT COALESCE(SUM(bytes),0) FROM hub_reservations_v1 WHERE lane=?", key)
-            let lastAck = try optionalDouble("SELECT MAX(acked_at) FROM hub_outbox_v1 WHERE lane=? AND state=2", key)
+            let totals = try totals(lane)
             let rejection = try rejectionSummary(lane: lane)
-            return LaneUsage(lane: lane, pendingCount: pendingCount, pendingBytes: pendingBytes,
-                             acknowledgedCount: ackCount, acknowledgedBytes: ackBytes, reservedBytes: reserved,
+            return LaneUsage(lane: lane, pendingCount: totals.pendingCount, pendingBytes: totals.pendingCost,
+                             acknowledgedCount: totals.acknowledgedCount, acknowledgedBytes: totals.acknowledgedCost,
+                             reservedBytes: try externalReservedBytes(lane: lane),
                              capBytes: budgets[lane]?.maxBytes ?? 0,
-                             lastReceiptAt: lastAck.map { Date(timeIntervalSince1970: $0) },
+                             lastReceiptAt: totals.lastAcknowledgedAt.map { Date(timeIntervalSince1970: $0) },
                              lastRejectionReason: rejection.reason, lastRejectionAt: rejection.at,
                              rejectionCount: rejection.count)
         }
@@ -279,16 +391,7 @@ actor HubDurableOutbox {
         return (try textColumn(statement, 0), Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)), count)
     }
 
-    private func optionalDouble(_ sql: String, _ values: [Binding]) throws -> Double? {
-        let statement = try prepare(sql, values)
-        defer { sqlite3_finalize(statement) }
-        guard try step(statement) == SQLITE_ROW else { return nil }
-        return sqlite3_column_type(statement, 0) == SQLITE_NULL ? nil : sqlite3_column_double(statement, 0)
-    }
-
-    func pendingBytes(lane: String) throws -> Int64 {
-        try scalar("SELECT COALESCE(SUM(length(body)),0) FROM hub_outbox_v1 WHERE lane=?", [.text(lane)])
-    }
+    func pendingBytes(lane: String) throws -> Int64 { try totals(lane).pendingBodyBytes }
 
     /// Atomically reserve/release bytes owned by a producer outside this actor.
     /// A zero reservation removes the key. Existing outbox rows remain untouched.
@@ -296,12 +399,13 @@ actor HubDurableOutbox {
         guard let budget = budgets[lane], !key.isEmpty, key.utf8.count <= 256, bytes >= 0 else {
             throw Failure.invalidEnvelope
         }
+        if bytes > 0 { try refreshTotals() }
         try transaction {
             if bytes == 0 {
                 try execute("DELETE FROM hub_reservations_v1 WHERE lane=? AND reservation_key=?", [.text(lane), .text(key)])
                 return
             }
-            let retained = try scalar("SELECT COALESCE(SUM(\(Self.retainedCostSQL)),0) FROM hub_outbox_v1 WHERE lane=?", [.text(lane)])
+            let retained = try retainedBytes(lane: lane)
             let other = try scalar("SELECT COALESCE(SUM(bytes),0) FROM hub_reservations_v1 WHERE lane=? AND reservation_key<>?", [.text(lane), .text(key)])
             guard externalOriginalBytes >= 0, externalOriginalBytes <= budget.maxBytes,
                   bytes <= budget.maxBytes - externalOriginalBytes,
@@ -323,9 +427,7 @@ actor HubDurableOutbox {
         try scalar("SELECT COALESCE(SUM(bytes),0) FROM hub_reservations_v1 WHERE lane=?", [.text(lane)])
     }
 
-    func retainedBytes(lane: String) throws -> Int64 {
-        try scalar("SELECT COALESCE(SUM(\(Self.retainedCostSQL)),0) FROM hub_outbox_v1 WHERE lane=?", [.text(lane)])
-    }
+    func retainedBytes(lane: String) throws -> Int64 { try totals(lane).retainedCost }
 
     struct GPSReceiptCandidate: Sendable {
         let externalID: String
@@ -365,6 +467,7 @@ actor HubDurableOutbox {
                             protecting observationIDs: Set<UUID>) throws -> Int {
         let lane = lane(for: .gpsDelivery)
         guard let budget = budgets[lane] else { throw Failure.invalidBudget }
+        try refreshTotals()
         return try transaction {
             var used = try retainedBytes(lane: lane) + externalReservedBytes(lane: lane)
             let target = budget.maxBytes / 2
@@ -484,12 +587,15 @@ actor HubDurableOutbox {
 
     private func transaction<T>(_ operation: () throws -> T) throws -> T {
         try execute("BEGIN IMMEDIATE")
+        let countedAt = totalsVersion
         do {
             let result = try operation()
             try execute("COMMIT")
             return result
         } catch {
             try? execute("ROLLBACK")
+            // Totals counted inside this transaction were rolled back with it.
+            totalsVersion = countedAt
             throw error
         }
     }

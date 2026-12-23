@@ -164,6 +164,15 @@ slot; once acknowledged, only the identity/receipt ledger remains and it is coun
 128, never above 4096 (`HubDurableOutbox.retainedCostSQL`). Counting every acknowledged row a full page
 filled the 32 MiB GPS lane at about 8,192 rows (2026-10-11) and rejected all new positions. No receipt or
 identity is removed; this is lane byte accounting, not a free-disk guarantee.
+
+Admission and the usage report read per-lane totals instead of summing the table: four full passes per
+admission and 28 per report had become the main background disk load at 257,000 retained rows (2026-12-23).
+The totals are counted once per process and then kept by triggers in the transaction that changes the row,
+so a refused admission rolls both back. They are temporary to the connection: the file keeps its schema, and
+a write by another connection (`PRAGMA data_version`) makes them be counted again. The admission rules and
+limits are the same. `hub_outbox_pending_v1` indexes only rows still owed to the Hub, so a lease does not walk
+past every receipt; it is built once, on the first lease, and leasing works without it. A new query on
+`hub_outbox_v1` must not scan the table on a recurring path.
 A queued GPS sample is released by content, not by identity: its stored envelope hash must equal
 the envelope it produces now (`HubProducerContract.matchesStoredEnvelope`). The exact envelope is
 tried first. Only a sample persisted by a queue file that stored whole seconds (`timePrecision` is
