@@ -8,7 +8,8 @@
 - Explicitly out: pull requests #11, #15, #16 and #20; the `openclaw-plugin/` copy; the bound on
   ring capture files; the 2,329 retained recordings (269.5 MB) the server has no receipt for (owner
   decision open, untouched); recording coordinates taken at upload time instead of capture time.
-- Status: in-progress
+- Status: deployed to the owner's phone 2026-12-23 20:32 JST; open: recording on that build, and days of
+  background running without a new crash report
 
 ## Findings and changes
 
@@ -81,6 +82,16 @@ the glasses switch below.
   total equal. First count per process about 160 ms, index build about 310 ms once.
 - Ring archive with 9,900 records in the simulator: one save wrote 5.9 MB before; now a repeated
   download writes nothing, five new records 60 KB, one admitted batch 88 KB.
+
+On the phone (2026-12-23, build 6d91f5d, first two minutes, recording off by the owner):
+
+- Installed 20:32:47 JST, launched by 20:32:52 with the stored stop kept: `userStopIntent=true`, silent
+  launch, no engine start, one process, no error line.
+- Location, Health, Media and Glasses started ON; the server received `stopped:user` for audio and
+  `active` for the other four. Hub receipts arrived on the gps, health, status and raw lanes.
+- The first ring sync created `smart-ring-history/history.sqlite` with 10,000 records; the old JSON
+  is still there.
+- Not observed yet: recording switched ON, recovery on opening the app, and the crash staying away.
 
 ## Known limits, unchanged here
 
