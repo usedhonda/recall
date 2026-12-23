@@ -340,8 +340,13 @@ final class LocationManager: NSObject {
         let heldDuringProbe = handleParkedProbeFix(location, previousGood: previousGood, isInForeground: isInForeground)
         lastGoodLocation = location
         noteGoodFix(location)
-        await HubRawStream.shared.append(LocationSample(from: location, fixId: lastGoodFixId), route: .gpsTrack)
+        // A newer fix accepted during an await below replaces lastGoodFixId, and OFF clears it;
+        // the id sent (or queued) with this fix must stay this fix's own.
+        let fixId = lastGoodFixId
+        await HubRawStream.shared.append(LocationSample(from: location, fixId: fixId), route: .gpsTrack)
 
+        // Switched off meanwhile: no new send starts.
+        guard AppSettings.shared.locationEnabled else { return }
         // The heartbeat already reports an unmoved position; resending each probe fix
         // only repeats it.
         guard !heldDuringProbe else { return }
@@ -355,9 +360,6 @@ final class LocationManager: NSObject {
         defer { sendReservedAt = nil }
 
         let quality = qualityFor(location)
-        // A newer fix accepted during the await below replaces lastGoodFixId; the id sent
-        // (or queued) with this fix must stay this fix's own.
-        let fixId = lastGoodFixId
 
         if isInForeground {
             let payload = LocationPayload(from: location, quality: quality, fixId: fixId)
@@ -930,16 +932,19 @@ final class LocationManager: NSObject {
         }
 
         let quality = qualityFor(location)
+        let fixId = lastGoodFixId
         let isInForeground = UIApplication.shared.applicationState == .active
 
         sendReservedAt = Date()
         if isInForeground {
-            let payload = LocationPayload(from: location, quality: quality, fixId: lastGoodFixId)
+            let payload = LocationPayload(from: location, quality: quality, fixId: fixId)
             Task {
                 defer {
                     self.sendReservedAt = nil
                     ServerHealthMonitor.shared.heartbeatSent()
                 }
+                // Switched off before this ran: no new send starts.
+                guard AppSettings.shared.locationEnabled else { return }
                 self.totalAttemptedSends += 1
                 self.lastAttemptAt = Date()
                 let result = await TelemetryService.shared.sendLocation(payload)
@@ -961,12 +966,14 @@ final class LocationManager: NSObject {
             }
         } else {
             // BG heartbeat: try direct send first, fallback to queue
-            let payload = LocationPayload(from: location, quality: quality, fixId: lastGoodFixId)
+            let payload = LocationPayload(from: location, quality: quality, fixId: fixId)
             Task {
                 defer {
                     self.sendReservedAt = nil
                     ServerHealthMonitor.shared.heartbeatSent()
                 }
+                // Switched off before this ran: no new send starts.
+                guard AppSettings.shared.locationEnabled else { return }
                 self.totalAttemptedSends += 1
                 self.lastAttemptAt = Date()
                 let result = await TelemetryService.shared.sendLocation(payload)
@@ -994,7 +1001,7 @@ final class LocationManager: NSObject {
                         self.totalHttpErrors += 1
                         self.recordNetworkError(detail)
                     }
-                    let sample = LocationSample(from: location, quality: quality, fixId: lastGoodFixId)
+                    let sample = LocationSample(from: location, quality: quality, fixId: fixId)
                     if !(await LocationQueue.shared.enqueue(sample)) {
                         ActivityLogger.shared.log(.telemetry, "location queue admission rejected")
                     }

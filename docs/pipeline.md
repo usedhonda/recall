@@ -257,7 +257,8 @@ Any Wi-Fi rejoin, location OFF, authorization loss or expiry restores the normal
 
 Location OFF also forgets the last position (`LocationManager.forgetPosition`), and a fix that
 was already on its way is ignored. Audio uploads, glasses photos and Wi-Fi events attach that
-position, so without this they kept carrying it until the process ended.
+position, so without this they kept carrying it until the process ended. Location and Health
+check their switch again after reading, so an OFF that arrives meanwhile starts no new send.
 The window is memory-only and does not survive a process restart. Fast cadence alone does
 not end it (30 seconds is slower than the temporary 10 seconds). Existing FG100/BG200-meter
 acceptance, server-side departure confirmation, all data-policy gates and other streams

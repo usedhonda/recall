@@ -532,6 +532,7 @@ final class TelemetryUploader: NSObject {
 
         let now = Date()
         let payload = await manager.aggregateHealthPayload(from: now.addingTimeInterval(-3600), to: now)
+        guard manager.isEnabled else { return nil }
 
         let hasData = !payload.records.isEmpty
             || payload.sleep != nil

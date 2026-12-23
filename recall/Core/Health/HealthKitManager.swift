@@ -435,12 +435,18 @@ final class HealthKitManager {
         isSkippingForLock = false
 
         await syncRawSamples()
+        guard isEnabled else { return }
 
         totalQueries += 1
         lastQueryAt = Date()
         lastSendResult = .sending
 
         let payload = await aggregateHealthPayload(from: start, to: end)
+        // Switched off while the store was being read: no new send starts.
+        guard isEnabled else {
+            lastSendResult = .none
+            return
+        }
 
         let isBackground = UIApplication.shared.applicationState != .active
         ActivityLogger.shared.log(.health, "Queried \(start.formatted(.dateTime.hour().minute()))–\(end.formatted(.dateTime.hour().minute())) [\(isBackground ? "bg" : "fg")] records=\(payload.records.count)")
@@ -1167,8 +1173,11 @@ final class HealthKitManager {
             var anchor = defaults.data(forKey: key).flatMap {
                 try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: $0)
             }
-            while true {
+            while isEnabled {
                 guard let page = await queryRawPage(type: type, floor: floor, anchor: anchor) else { break }
+                // Switched off meanwhile: this page is not recorded as read, so it comes again
+                // once Health is back on.
+                guard isEnabled else { return }
                 var next = ledger
                 let news = next.news(items: page.items, deleted: page.deleted)
                 let encoded = news.items.compactMap { try? HubRawEvent.encoder.encode($0) }
