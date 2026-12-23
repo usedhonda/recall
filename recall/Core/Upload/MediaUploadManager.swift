@@ -36,23 +36,29 @@ final class MediaUploadManager {
 
     func startProcessing(modelContainer: ModelContainer) {
         guard !isUploading else { return }
-        if !recoveredPersistedQueue {
-            do {
-                try recoverPersistedQueue(context: ModelContext(modelContainer))
-                recoveredPersistedQueue = true
-            } catch {
-                activity.log(.error, "[media] startup recovery could not be saved; queue retained")
-                return
-            }
-        }
         shouldContinue = true
         isUploading = true
         Self.logger.info("MediaUploadManager started")
         activity.log(.upload, "[media] queue started")
 
         processingTask = Task { [weak self] in
+            await self?.recoverPersistedQueueOnce(modelContainer: modelContainer)
             await self?.cleanupHubAckedFiles(modelContainer: modelContainer)
             await self?.processLoop(modelContainer: modelContainer)
+        }
+    }
+
+    /// Tries until it succeeds: giving up would leave retained media waiting for the next
+    /// import or process start.
+    private func recoverPersistedQueueOnce(modelContainer: ModelContainer) async {
+        while !recoveredPersistedQueue, !Task.isCancelled {
+            do {
+                try recoverPersistedQueue(context: ModelContext(modelContainer))
+                recoveredPersistedQueue = true
+            } catch {
+                activity.log(.error, "[media] startup recovery failed; queue retained, next try in 60s: \(error.localizedDescription)")
+                try? await Task.sleep(for: .seconds(60))
+            }
         }
     }
 
