@@ -13,13 +13,24 @@ actor HubRawStream {
     /// every second, and a 2 s window turned them into ~1800 requests an hour.
     static let flushDelay: Duration = .seconds(30)
 
+    typealias Admission = @Sendable (HubRecallRoute, [Data]) async throws -> Void
+
     private struct Pending {
         var items: [Data] = []
         var flushScheduled = false
+        var isFlushing = false
     }
 
+    private let admission: Admission
     private var pending: [HubRecallRoute: Pending] = [:]
     private var lastFailureLogged: [HubRecallRoute: Date] = [:]
+
+    /// `admission` is replaceable so tests can hold a batch in flight.
+    init(admission: @escaping Admission = { route, items in
+        try await HubRawEvent.admit(route: route, items: items, deleted: [], occurredAt: Date())
+    }) {
+        self.admission = admission
+    }
 
     func append<Item: Encodable>(_ item: Item, route: HubRecallRoute) {
         guard let data = try? HubRawEvent.encoder.encode(item) else { return }
@@ -35,12 +46,19 @@ actor HubRawStream {
         }
     }
 
+    /// One flush per route at a time. The actor accepts other calls while a batch is being
+    /// admitted, so a second flush would send the same items again and then remove items that
+    /// were already gone, which ends the process. The flush already running takes whatever is
+    /// appended meanwhile.
     func flush(_ route: HubRecallRoute) async {
         pending[route]?.flushScheduled = false
+        guard pending[route]?.isFlushing == false else { return }
+        pending[route]?.isFlushing = true
+        defer { pending[route]?.isFlushing = false }
         while let items = pending[route]?.items, !items.isEmpty {
             let batch = Array(items.prefix(Self.maxItemsPerEvent))
             do {
-                _ = try await HubRawEvent.admit(route: route, items: batch, deleted: [], occurredAt: Date())
+                try await admission(route, batch)
             } catch {
                 noteFailure(route)
                 if pending[route]?.flushScheduled == false {
