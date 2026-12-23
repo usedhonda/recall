@@ -61,11 +61,18 @@ available for later interpretation.
 
 ## Storage, identity and upload
 
-The separate `smart-ring-history.json` archive in Application Support is written
-atomically with iOS protection until first user authentication and excluded from
-device backup. It holds up to 10,000 records, including queued identities. At
-capacity it refuses new data visibly instead of evicting records or forgetting
+The separate `smart-ring-history/history.sqlite` archive in Application Support has
+iOS protection until first user authentication, and its folder is excluded from device
+backup, journal included. It holds up to 10,000 records, including queued identities.
+At capacity it refuses new data visibly instead of evicting records or forgetting
 deduplication history. The archive is not part of the audio-storage cap.
+
+Each record is one row and a change writes only the rows it touches, in one
+transaction; a repeated download that adds nothing writes nothing. Until 2026-12-23
+the archive was one JSON document (`smart-ring-history.json`), rewritten whole for
+every category read and every admitted batch. The first open imports that document
+and leaves it in place; it is not read again. If it cannot be read, nothing is stored
+and the sync reports the error, so a later open tries again.
 
 An observation UUID is `ring-<SHA256>` over the hashed CoreBluetooth peripheral
 identifier, explicit clock time zone and record bytes 3–14. Download sequence
@@ -86,7 +93,7 @@ The existing `recall.health-samples.v1` route and `metadata-raw` lane carry ring
 items; no new Hub route/provisioning is introduced. A provisioned health-samples
 route is still required for upload, independently of the HealthKit toggle. With
 no route/configuration, records remain local. Like the existing raw-health policy,
-records older than the first ring archive creation minus 14 days are retained
+records already older than 14 days when the first ring reading was saved are retained
 locally and held from admission pending a retention decision. The UI counts held
 records separately within pending records. The boundary persists across restarts.
 

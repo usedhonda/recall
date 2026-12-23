@@ -336,7 +336,8 @@ final class SmartRingManager {
 
     private func archive() throws -> SmartRingStore {
         if let store { return store }
-        let created = try SmartRingStore(url: SmartRingStore.defaultURL)
+        let created = try SmartRingStore(url: SmartRingStore.defaultURL,
+                                         legacyArchive: SmartRingStore.legacyArchiveURL)
         store = created
         return created
     }

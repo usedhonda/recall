@@ -30,7 +30,7 @@ final class SmartRingTests: XCTestCase {
             return try SmartRingSample(record: record, peripheralID: peripheral, firmware: "0.7.5.0", timeZone: TimeZone(secondsFromGMT: 0)!)
         }
         let records = try [item(0x10), item(0x20), item(0x30)]
-        let store = try SmartRingStore(url: folder.appendingPathComponent("ring.json"), uploadFloor: .distantPast)
+        let store = try SmartRingStore(url: folder.appendingPathComponent("ring.sqlite"), uploadFloor: .distantPast)
         try await store.merge(Array(records.prefix(2)), capturedAt: Date(timeIntervalSince1970: 1))
         var firstBody: Data?
         do {
@@ -121,7 +121,7 @@ final class SmartRingTests: XCTestCase {
     func testArchiveDeduplicatesAcrossRestartsAndNeverEvictsForCapacity() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("ring.json")
+        let file = folder.appendingPathComponent("ring.sqlite")
         let store = try SmartRingStore(url: file, capacity: 1, uploadFloor: .distantPast)
         let added = try await store.merge([sample(), sample(sequence: 1)], capturedAt: Date(timeIntervalSince1970: 1))
         XCTAssertEqual(added, 1)
@@ -148,7 +148,7 @@ final class SmartRingTests: XCTestCase {
     func testFullArchivePrunesOnlyAdmittedReadingsAndKeepsDuplicateProtection() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("ring.json")
+        let file = folder.appendingPathComponent("ring.sqlite")
         let old = try [hrv(0x10), hrv(0x11), hrv(0x12)]
         let store = try SmartRingStore(url: file, capacity: 3, uploadFloor: .distantPast)
         try await store.merge(old, capturedAt: Date(timeIntervalSince1970: 1))
@@ -178,7 +178,7 @@ final class SmartRingTests: XCTestCase {
         enum Refused: Error { case full }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("ring.json")
+        let file = folder.appendingPathComponent("ring.sqlite")
         let store = try SmartRingStore(url: file, uploadFloor: .distantPast)
         try await store.merge([sample()], capturedAt: Date(timeIntervalSince1970: 1.125))
         var original: (Data, String, Date)?
@@ -203,10 +203,119 @@ final class SmartRingTests: XCTestCase {
         XCTAssertEqual(repeated, 0)
     }
 
+    /// What builds before the row store wrote: the whole archive in one JSON document.
+    private struct EarlierArchive: Encodable {
+        struct Entry: Encodable {
+            let sample: SmartRingSample
+            let capturedAt: Date
+            let queued: Bool
+            var availableAt: Date? = nil
+        }
+        let entries: [Entry]
+        let frozenBatch: [String]
+        let uploadFloor: Date
+        let pruned: [SmartRingStore.Identity]?
+    }
+
+    func testEarlierJSONArchiveIsImportedOnceAndLeftInPlace() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("ring.sqlite"), legacy = folder.appendingPathComponent("ring.json")
+        let sent = try hrv(0x10), frozen = try hrv(0x11), waiting = try hrv(0x12), forgotten = try hrv(0x13)
+        let capturedAt = Date(timeIntervalSinceReferenceDate: 1.1)
+        let available = Date(timeIntervalSinceReferenceDate: 2.3)
+        try JSONEncoder().encode(EarlierArchive(
+            entries: [.init(sample: sent, capturedAt: capturedAt, queued: true, availableAt: available),
+                      .init(sample: frozen, capturedAt: capturedAt, queued: false),
+                      .init(sample: waiting, capturedAt: capturedAt, queued: false)],
+            frozenBatch: [frozen.uuid], uploadFloor: .distantPast,
+            pruned: [.init(uuid: forgotten.uuid, readingKey: forgotten.readingKey, end: forgotten.end)])).write(to: legacy)
+        let before = try Data(contentsOf: legacy)
+
+        let store = try SmartRingStore(url: file, legacyArchive: legacy)
+        var counts = await store.counts()
+        XCTAssertEqual(counts.stored, 3)
+        XCTAssertEqual(counts.pending, 2)
+        XCTAssertEqual(counts.held, 0, "the saved upload boundary came along")
+        let projected = await store.samplesForHealthSnapshot()
+        XCTAssertEqual(projected.map(\.uuid), [sent.uuid, frozen.uuid, waiting.uuid])
+        XCTAssertEqual(projected.map(\.availableAt), [available, nil, nil])
+        XCTAssertEqual(projected.first?.capturedAt, capturedAt)
+        let repeated = try await store.merge([sent, forgotten], capturedAt: Date())
+        XCTAssertEqual(repeated, 0)
+
+        // The interrupted batch goes out alone, under the identity it already had.
+        var admitted: [(Data, String)] = []
+        try await store.drain { payload, id, _ in admitted.append((payload, id)) }
+        XCTAssertEqual(admitted.count, 2)
+        let firstBody = HubRawEvent.sourcePayload(items: [try HubRawEvent.encoder.encode(frozen)], deleted: [])
+        XCTAssertEqual(admitted.first?.0, firstBody)
+        XCTAssertEqual(admitted.first?.1, "ring-" + SmartRingSample.hash(firstBody))
+
+        XCTAssertEqual(try Data(contentsOf: legacy), before)
+        let reopened = try SmartRingStore(url: file, legacyArchive: legacy)
+        counts = await reopened.counts()
+        XCTAssertEqual(counts.stored, 3)
+        XCTAssertEqual(counts.pending, 0, "a second import would send everything again")
+    }
+
+    func testAnUnreadableEarlierArchiveIsReportedAndImportedOnceItReads() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("ring.sqlite"), legacy = folder.appendingPathComponent("ring.json")
+        try Data("not json".utf8).write(to: legacy)
+        XCTAssertThrowsError(try SmartRingStore(url: file, legacyArchive: legacy))
+        try JSONEncoder().encode(EarlierArchive(
+            entries: [.init(sample: sample(), capturedAt: Date(), queued: true)],
+            frozenBatch: [], uploadFloor: .distantPast, pruned: nil)).write(to: legacy)
+        let store = try SmartRingStore(url: file, legacyArchive: legacy)
+        let counts = await store.counts()
+        XCTAssertEqual(counts.stored, 1)
+    }
+
+    /// Every sync downloads history the archive already has; that used to rewrite all of it.
+    func testARepeatedDownloadWritesNothing() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("ring.sqlite")
+        let store = try SmartRingStore(url: file, uploadFloor: .distantPast)
+        let samples = try [hrv(0x10), hrv(0x11)]
+        try await store.merge(samples, capturedAt: Date(timeIntervalSince1970: 1), availableAt: Date(timeIntervalSince1970: 1))
+        let before = try Data(contentsOf: file)
+        let added = try await store.merge(samples, capturedAt: Date(timeIntervalSince1970: 2),
+                                          availableAt: Date(timeIntervalSince1970: 2))
+        XCTAssertEqual(added, 0)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        // Not a store that never writes: one new reading changes the file.
+        try await store.merge([hrv(0x12)], capturedAt: Date(timeIntervalSince1970: 3))
+        XCTAssertNotEqual(try Data(contentsOf: file), before)
+    }
+
+    /// Opening the store is not a first reading: a phone set up long before its first ring sync
+    /// must not send everything measured since then.
+    func testTheUploadBoundaryIsFixedByTheFirstSavedReading() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("ring.sqlite")
+        final class Clock: @unchecked Sendable { var floor = Date.distantPast }
+        let clock = Clock()
+        let first = try SmartRingStore(url: file, uploadFloor: clock.floor)
+        clock.floor = .distantFuture        // days of failed syncs in the same process
+        try await first.merge([sample()], capturedAt: Date())
+        var held = await first.counts().held
+        XCTAssertEqual(held, 1)
+        let later = try SmartRingStore(url: file, uploadFloor: .distantPast)
+        held = await later.counts().held
+        XCTAssertEqual(held, 1, "the boundary saved with the first reading stands")
+        XCTAssertEqual(try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+    }
+
     func testOldHistoryIsRetainedLocallyWithoutPassingTheRetentionFloor() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let store = try SmartRingStore(url: folder.appendingPathComponent("ring.json"), uploadFloor: .distantFuture)
+        let store = try SmartRingStore(url: folder.appendingPathComponent("ring.sqlite"), uploadFloor: .distantFuture)
         try await store.merge([sample()], capturedAt: Date())
         try await store.drain { _, _, _ in XCTFail("old history must be held") }
         let counts = await store.counts()
