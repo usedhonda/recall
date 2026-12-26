@@ -77,6 +77,10 @@ them. Marked **Apple** (official docs), **Community** (forum reports, not offici
 
 - Observed: a first anchored pass returned about 369,000 deletions, almost none for samples recall
   had sent. They carry only ids. Recall now forwards only deletions of what Hub received.
+- What Hub holds is remembered in `health-sample-ledger.sqlite` (`HealthSampleLedgerStore`), one row
+  per entry; a page writes only the rows it changes. The earlier `health-sample-ledger.json`, which
+  every page rewrote whole, is read once and left in place. The HealthKit anchor moves only after the
+  ledger is saved.
 
 ## Checking by hand
 
