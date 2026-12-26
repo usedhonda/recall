@@ -79,7 +79,6 @@ final class HubDeliveryService {
         }
     }
 
-    var isConfigured: Bool { configuration != nil && outbox != nil && transport != nil }
     func isEnabled(_ route: HubRecallRoute) -> Bool { HubProvisioning.shared.enabledRoutes.contains(route.enablingRoute.rawValue) }
     func legacyDisabled(_ route: HubRecallRoute) -> Bool { HubProvisioning.shared.legacyDisabledRoutes.contains(route.rawValue) }
 

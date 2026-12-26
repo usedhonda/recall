@@ -91,12 +91,6 @@ final class RingBuffer: @unchecked Sendable {
         return (lastLocked(wanted), total, skipped)
     }
 
-    /// Read the last N seconds of samples from the buffer.
-    func read(lastSeconds seconds: TimeInterval, sampleRate: Int = 16_000) -> [Float] {
-        let count = min(Int(seconds * Double(sampleRate)), filled)
-        return read(lastSamples: count)
-    }
-
     /// Read the last N samples from the buffer.
     func read(lastSamples count: Int) -> [Float] {
         lock.lock()

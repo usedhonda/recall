@@ -287,11 +287,6 @@ enum HealthSendResult {
     case sent(status: Int, body: String)
     case error(String)
 
-    var isSent: Bool {
-        if case .sent = self { return true }
-        return false
-    }
-
     var isSending: Bool {
         if case .sending = self { return true }
         return false

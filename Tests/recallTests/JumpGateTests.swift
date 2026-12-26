@@ -87,4 +87,18 @@ final class JumpGateTests: XCTestCase {
         XCTAssertEqual(result.decision, .accept)
         XCTAssertEqual(result.streak, 0)
     }
+
+    // (4b) The fix above is close enough to pass on speed alone. After a flight the distance is
+    // not: only the age of the anchor lets it through.
+    func testAnArrivalFarAwayIsAcceptedOnceTheAnchorIsStale() {
+        let farAway = CLLocationCoordinate2D(latitude: 0, longitude: 90)
+        func evaluate(after seconds: TimeInterval) -> JumpGate.Result {
+            JumpGate.evaluate(candidate: (farAway, at(seconds)), anchor: (anchorCoord, t0), streak: 0)
+        }
+        XCTAssertEqual(evaluate(after: 299).decision, .reject)
+        for seconds in [300, 400, 0, -5] as [TimeInterval] {
+            XCTAssertEqual(evaluate(after: seconds), JumpGate.Result(decision: .accept, streak: 0, impliedSpeed: 0),
+                           "after \(seconds) s")
+        }
+    }
 }

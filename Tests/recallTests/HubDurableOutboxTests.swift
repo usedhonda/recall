@@ -142,6 +142,8 @@ final class HubDurableOutboxTests: XCTestCase {
         try await box.enqueue(original)
         do { try await box.enqueue(event("one", value: 2)); XCTFail("immutable conflict") } catch {}
         try await box.acknowledge(responseData: response(original), externalID: original.externalID)
+        // The same answer again, as after a lost response, is not a mismatch.
+        try await box.acknowledge(responseData: response(original), externalID: original.externalID)
         try await box.enqueue(original)
         do { try await box.enqueue(event("one", value: 2)); XCTFail("tombstone conflict") } catch {}
         let lease = try await box.leaseNext(lane: "gps-delivery", duration: 1)
@@ -389,6 +391,12 @@ final class HubDurableOutboxTests: XCTestCase {
         do { try await box.enqueue(first); XCTFail("fixture is larger than reservation") } catch {
             XCTAssertEqual(error as? HubDurableOutbox.Failure, .laneFull)
         }
+
+        let exactPath = url()
+        defer { try? FileManager.default.removeItem(at: exactPath) }
+        let exact = try HubDurableOutbox(url: exactPath, budgets: ["audio-original": .init(
+            maxBytes: 100_000, maxItems: 8, maxTombstones: 8, maxOriginalBytes: Int64(first.originalByteLength))])
+        try await exact.enqueue(first)
     }
 
     func testConcurrentInstancesCannotOveradmitOrDoubleLease() async throws {
@@ -596,5 +604,315 @@ final class HubDurableOutboxTests: XCTestCase {
             XCTAssertTrue(persistedObject[0]["timestamp"] is String, "older queue readers keep their string format")
         }
         XCTAssertTrue(matches(original, at: originalAt, legacyMS: false))
+    }
+
+    // MARK: - Limits
+
+    private func refusal(_ body: () async throws -> Void) async -> HubDurableOutbox.Failure? {
+        do { try await body(); return nil } catch { return error as? HubDurableOutbox.Failure }
+    }
+
+    func testABudgetThatCouldNeverAdmitAnythingIsRefused() throws {
+        typealias Budget = HubDurableOutbox.LaneBudget
+        XCTAssertNoThrow(try Budget(maxBytes: 1, maxItems: 1, maxTombstones: 1, maxOriginalBytes: 0))
+        XCTAssertThrowsError(try Budget(maxBytes: 0, maxItems: 1, maxTombstones: 1))
+        XCTAssertThrowsError(try Budget(maxBytes: 1, maxItems: 0, maxTombstones: 1))
+        XCTAssertThrowsError(try Budget(maxBytes: 1, maxItems: 1, maxTombstones: 0))
+        XCTAssertThrowsError(try Budget(maxBytes: 1, maxItems: 1, maxTombstones: 1, maxOriginalBytes: -1))
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        XCTAssertThrowsError(try HubDurableOutbox(url: path, budgets: [:]))
+        XCTAssertThrowsError(try HubDurableOutbox(url: path, budgets: ["": Budget(maxBytes: 1, maxItems: 1, maxTombstones: 1)]))
+    }
+
+    /// Everything that shares the byte budget, together, up to the last byte and one past it.
+    func testRowsReservationsAndSourceFilesShareOneLimitToTheByte() async throws {
+        let first = try event("first"), second = try event("other")
+        let rows = Int64(first.encodedJSON.count + second.encodedJSON.count) + 2 * 4096
+        for (spare, expected) in [(0, nil), (-1, .laneFull)] as [(Int64, HubDurableOutbox.Failure?)] {
+            let path = url()
+            defer { try? FileManager.default.removeItem(at: path) }
+            let box = try HubDurableOutbox(url: path, budgets: budgets(bytes: rows + 300 + 50 + spare))
+            try await box.enqueue(first)
+            try await box.setExternalReservation(lane: "gps-delivery", key: "queue", bytes: 300)
+            let result = await refusal { try await box.enqueue(second, externalOriginalBytes: 50) }
+            XCTAssertEqual(result, expected, "spare \(spare)")
+        }
+    }
+
+    func testAnEmptyLaneStillRefusesWhatReservationAndFileLeaveNoRoomFor() async throws {
+        let item = try event("only")
+        let row = Int64(item.encodedJSON.count) + 4096
+        for (reserved, file, expected) in [(100, 0, nil), (101, 0, .laneFull), (0, 101, .laneFull),
+                                           (60, 41, .laneFull), (60, 40, nil), (0, row + 101, .laneFull), (0, -1, .laneFull)]
+            as [(Int64, Int64, HubDurableOutbox.Failure?)] {
+            let path = url()
+            defer { try? FileManager.default.removeItem(at: path) }
+            let box = try HubDurableOutbox(url: path, budgets: budgets(bytes: row + 100))
+            try await box.setExternalReservation(lane: "gps-delivery", key: "queue", bytes: reserved)
+            let result = await refusal { try await box.enqueue(item, externalOriginalBytes: file) }
+            XCTAssertEqual(result, expected, "reserved \(reserved), file \(file)")
+        }
+    }
+
+    /// Items and original bytes are limited only while they are owed: an answer makes room.
+    func testPendingItemsAndOriginalsFreeTheirRoomWhenAcknowledged() async throws {
+        let items = try (0..<4).map { try event("audio-\($0)", route: .audioOriginal) }
+        let original = Int64(items[0].originalByteLength)
+        for budget in [try HubDurableOutbox.LaneBudget(maxBytes: 100_000, maxItems: 2, maxTombstones: 8),
+                       try HubDurableOutbox.LaneBudget(maxBytes: 100_000, maxItems: 8, maxTombstones: 8,
+                                                       maxOriginalBytes: 2 * original)] {
+            let path = url()
+            defer { try? FileManager.default.removeItem(at: path) }
+            let box = try HubDurableOutbox(url: path, budgets: ["audio-original": budget])
+            try await box.enqueue(items[0])
+            try await box.enqueue(items[1])
+            let full = await refusal { try await box.enqueue(items[2]) }
+            XCTAssertEqual(full, .laneFull)
+            try await box.acknowledge(responseData: response(items[0]), externalID: items[0].externalID)
+            let freed = await refusal { try await box.enqueue(items[2]) }
+            XCTAssertNil(freed)
+            let again = await refusal { try await box.enqueue(items[3]) }
+            XCTAssertEqual(again, .laneFull)
+        }
+    }
+
+    func testAnAcknowledgedRowCostsItsIdentityItsReceiptsAndAFixedOverhead() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let audio = try event("audio", route: .audioOriginal)
+        try await box.enqueue(audio)
+        try await box.acknowledge(responseData: response(audio), externalID: audio.externalID)
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var query: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT length(receipt), length(processing_receipt) FROM hub_outbox_v1", -1, &query, nil), SQLITE_OK)
+        defer { sqlite3_finalize(query) }
+        XCTAssertEqual(sqlite3_step(query), SQLITE_ROW)
+        let receipts = sqlite3_column_int64(query, 0) + sqlite3_column_int64(query, 1)
+        let identity = audio.externalID.utf8.count + "audio-original".utf8.count + 64 + (audio.originalSHA256 ?? "").utf8.count
+        let cost = try await box.retainedBytes(lane: "audio-original")
+        XCTAssertEqual(cost, Int64(identity) + receipts + 128)
+    }
+
+    func testReservationsShareOneLimitToTheByte() async throws {
+        let item = try event("row")
+        let row = Int64(item.encodedJSON.count) + 4096
+        for (other, bytes, file, expected) in [(100, 200, 0, nil), (100, 201, 0, .laneFull), (100, 150, 50, nil), (100, 151, 50, .laneFull),
+                                               (0, 1, row + 300, .laneFull), (0, 1, -1, .laneFull)]
+            as [(Int64, Int64, Int64, HubDurableOutbox.Failure?)] {
+            let path = url()
+            defer { try? FileManager.default.removeItem(at: path) }
+            let box = try HubDurableOutbox(url: path, budgets: budgets(bytes: row + 300))
+            try await box.enqueue(item)
+            try await box.setExternalReservation(lane: "gps-delivery", key: "other", bytes: other)
+            let result = await refusal {
+                try await box.setExternalReservation(lane: "gps-delivery", key: "mine", bytes: bytes, externalOriginalBytes: file)
+            }
+            XCTAssertEqual(result, expected, "\(other) \(bytes) \(file)")
+        }
+    }
+
+    // MARK: - Answers the rest of the app acts on
+
+    /// Uploaders ask these two before they treat an original as handed over.
+    func testAnOriginalMatchesOnlyItsOwnIdentityHashAndLength() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let audio = try event("audio", route: .audioOriginal)
+        let absent = try await box.contains(externalID: audio.externalID)
+        XCTAssertFalse(absent)
+        try await box.enqueue(audio)
+        let present = try await box.contains(externalID: audio.externalID)
+        XCTAssertTrue(present)
+        let length = audio.originalByteLength
+        for (id, hash, bytes, expected) in [(audio.externalID, audio.originalSHA256, length, true),
+                                            (audio.externalID, "other", length, false),
+                                            (audio.externalID, audio.originalSHA256, length + 1, false),
+                                            ("unknown", audio.originalSHA256, length, false)] {
+            let matches = try await box.matchesOriginal(externalID: id, sha256: hash, byteLength: bytes)
+            XCTAssertEqual(matches, expected)
+        }
+    }
+
+    func testALeaseNeedsAKnownLaneAndARealDurationAndEndsOnTime() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        try await box.enqueue(event("one"))
+        let start = Date(timeIntervalSince1970: 100)
+        let lane = await refusal { _ = try await box.leaseNext(lane: "unknown", duration: 1) }
+        XCTAssertEqual(lane, .invalidBudget)
+        for duration in [0, -1, .infinity, .nan] as [TimeInterval] {
+            let result = await refusal { _ = try await box.leaseNext(lane: "gps-delivery", now: start, duration: duration) }
+            XCTAssertEqual(result, .invalidLease)
+        }
+        let first = try await box.leaseNext(lane: "gps-delivery", now: start, duration: 10)
+        XCTAssertEqual(first?.expiresAt, start.addingTimeInterval(10))
+        let second = try await box.leaseNext(lane: "gps-delivery", now: start.addingTimeInterval(10), duration: 10)
+        XCTAssertNotNil(second, "the row is free again the moment its lease ends")
+    }
+
+    func testALaterProcessingStateIsStoredForThatRowOnly() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let one = try event("one", route: .audioOriginal), two = try event("two", route: .audioOriginal)
+        for item in [one, two] {
+            try await box.enqueue(item)
+            try await box.acknowledge(responseData: response(item), externalID: item.externalID)
+        }
+        try await box.acknowledge(responseData: response(one, processingState: "completed"), externalID: one.externalID)
+
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var query: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT CAST(processing_receipt AS TEXT) FROM hub_outbox_v1 ORDER BY rowid", -1, &query, nil), SQLITE_OK)
+        defer { sqlite3_finalize(query) }
+        for state in ["completed", "pending"] {
+            XCTAssertEqual(sqlite3_step(query), SQLITE_ROW)
+            XCTAssertTrue(String(cString: sqlite3_column_text(query, 0)).contains("\"\(state)\""), state)
+        }
+    }
+
+    func testReclaimingStopsAsSoonAsHalfTheLaneIsFree() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let filler = try HubDurableOutbox(url: path, budgets: budgets(bytes: 1_000_000, slots: 100))
+        for _ in 0..<20 {
+            let item = try event(UUID().uuidString)
+            try await filler.enqueue(item)
+            try await filler.acknowledge(responseData: response(item), externalID: item.externalID)
+        }
+        let used = try await filler.retainedBytes(lane: "gps-delivery")
+        // The same rows in a lane they fill completely.
+        let box = try HubDurableOutbox(url: path, budgets: budgets(bytes: used, slots: 100))
+        let candidates = try await box.gpsReceiptReclamationCandidates()
+        XCTAssertEqual(candidates.count, 20)
+        XCTAssertEqual(candidates.reduce(0) { $0 + $1.chargedBytes }, used)
+        let removed = try await box.reclaimGPSReceipts(candidates, protecting: [])
+        let left = try await box.retainedBytes(lane: "gps-delivery")
+        XCTAssertEqual(removed, 10)
+        XCTAssertLessThanOrEqual(left, used / 2)
+        XCTAssertGreaterThan(left + candidates[0].chargedBytes, used / 2, "nothing more is removed than needed")
+    }
+
+    func testRefusalsAreReportedForTheirOwnLaneAndTheirNumberOfKindsIsBounded() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        try await box.recordGap(lane: "gps-delivery", reason: "admission_lane_full", at: Date(timeIntervalSince1970: 10))
+        try await box.recordGap(lane: "gps-delivery", reason: "admission_lane_full", at: Date(timeIntervalSince1970: 20))
+        try await box.recordGap(lane: "gps-delivery", reason: "admission_failed", at: Date(timeIntervalSince1970: 30))
+        let usage = try await box.usage()
+        let gps = usage.first { $0.lane == "gps-delivery" }, audio = usage.first { $0.lane == "audio-original" }
+        XCTAssertEqual(gps?.lastRejectionReason, "admission_lane_full")
+        XCTAssertEqual(gps?.lastRejectionAt, Date(timeIntervalSince1970: 20))
+        XCTAssertEqual(gps?.rejectionCount, 2)
+        XCTAssertNil(audio?.lastRejectionReason)
+        XCTAssertNil(audio?.lastRejectionAt)
+        XCTAssertEqual(audio?.rejectionCount, 0)
+
+        for index in 0..<126 { try await box.recordGap(lane: "gps-delivery", reason: "kind-\(index)") }
+        let extra = await refusal { try await box.recordGap(lane: "gps-delivery", reason: "one too many") }
+        XCTAssertEqual(extra, .receiptSlotsFull)
+        try await box.recordGap(lane: "gps-delivery", reason: "admission_lane_full")
+        let long = await refusal { try await box.recordGap(lane: "gps-delivery", reason: String(repeating: "x", count: 65)) }
+        XCTAssertEqual(long, .invalidEnvelope)
+    }
+
+    /// An earlier file has neither the processing receipt nor the time of the answer.
+    func testAFileFromBeforeTheLaterColumnsIsUpgradedInPlace() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE hub_outbox_v1 (id TEXT PRIMARY KEY, lane TEXT NOT NULL, body BLOB, body_hash TEXT NOT NULL, original_hash TEXT NOT NULL, original_bytes INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0, receipt BLOB)", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let audio = try event("audio", route: .audioOriginal)
+        try await box.enqueue(audio)
+        try await box.acknowledge(responseData: response(audio), externalID: audio.externalID)
+        let receipt = try await box.storedReceipt(externalID: audio.externalID)
+        XCTAssertEqual(receipt?.externalID, audio.externalID)
+        let usage = try await box.usage().first { $0.lane == "audio-original" }
+        XCTAssertNotNil(usage?.lastReceiptAt)
+    }
+
+    func testTheAdmittedHashIsKnownOnlyOnceTheHubAnswered() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let item = try event("one")
+        try await box.enqueue(item)
+        let pending = try await box.storedBodyHash(externalID: item.externalID)
+        XCTAssertNil(pending)
+        try await box.acknowledge(responseData: response(item), externalID: item.externalID)
+        let stored = try await box.storedBodyHash(externalID: item.externalID)
+        XCTAssertEqual(stored, SHA256.hash(data: item.encodedJSON).map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// A row is owed with its body or answered with its receipt. Anything else must stop, not be sent
+    /// or counted as delivered.
+    func testARowThatIsNeitherOwedNorAnsweredIsReportedAsCorrupt() async throws {
+        for damage in ["state=2", "body=NULL", "receipt=x'00'", "state=2, body=NULL", "state=7", "state=2, receipt=x'00'"] {
+            let path = url()
+            defer { try? FileManager.default.removeItem(at: path) }
+            let item = try event("one")
+            try await HubDurableOutbox(url: path, budgets: budgets()).enqueue(item)
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(db, "UPDATE hub_outbox_v1 SET \(damage)", nil, nil, nil), SQLITE_OK)
+            sqlite3_close(db)
+            let box = try HubDurableOutbox(url: path, budgets: budgets())
+            let result = await refusal { _ = try await box.contains(externalID: item.externalID) }
+            XCTAssertEqual(result, .corruptRecord, damage)
+        }
+    }
+
+    /// A write that did not happen must never look like an admission: the caller drops its copy.
+    func testALockedFileIsWaitedForBrieflyAndThenReported() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        _ = try await box.usage()
+        let item = try event("one")
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let asked = ContinuousClock.now
+        let refused = await refusal { try await box.enqueue(item) }
+        XCTAssertEqual(refused, .storage(SQLITE_BUSY))
+        XCTAssertGreaterThan(ContinuousClock.now - asked, .milliseconds(500), "a short lock is waited out")
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+        let stored = try await box.contains(externalID: item.externalID)
+        XCTAssertFalse(stored)
+
+        try await box.enqueue(item)
+    }
+
+    /// Audio answered before the processing receipt was stored has none to compare with. A later
+    /// answer that brings one is not the stored answer, so it is refused, not taken as a repeat.
+    func testAnAnswerWithAJobIsNotARepeatOfAnAnswerWithoutOne() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let audio = try event("audio", route: .audioOriginal)
+        let before = try HubDurableOutbox(url: path, budgets: budgets())
+        try await before.enqueue(audio)
+        try await before.acknowledge(responseData: response(audio), externalID: audio.externalID)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE hub_outbox_v1 SET processing_receipt=NULL", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let result = await refusal { try await box.acknowledge(responseData: response(audio), externalID: audio.externalID) }
+        XCTAssertEqual(result, .receiptMismatch)
     }
 }

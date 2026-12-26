@@ -183,14 +183,6 @@ final class TelemetryService {
 
     // MARK: - Background Location Queue + Upload
 
-    func queueAndUploadBackground(_ sample: LocationSample) async {
-        guard await LocationQueue.shared.enqueue(sample) else {
-            ActivityLogger.shared.log(.telemetry, "GPS queue admission rejected; not stored")
-            return
-        }
-        await TelemetryUploader.shared.triggerUpload()
-    }
-
     // MARK: - Health Send
 
     /// Durable foreground Hub binding seam. Registration happens before any

@@ -99,27 +99,7 @@ struct GlitchText: View {
 
 // MARK: - NeonGlow
 
-struct NeonGlow: ViewModifier {
-    let color: Color
-    var radius: CGFloat = 16
-    @State private var glowing = false
-
-    func body(content: Content) -> some View {
-        content
-            .shadow(color: color.opacity(glowing ? 0.8 : 0.4), radius: radius / 2)
-            .shadow(color: color.opacity(glowing ? 0.6 : 0.2), radius: radius)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 1.5).repeatForever(autoreverses: true)) {
-                    glowing = true
-                }
-            }
-    }
-}
-
 extension View {
-    func neonGlow(color: Color, radius: CGFloat = 16) -> some View {
-        modifier(NeonGlow(color: color, radius: radius))
-    }
 }
 
 // MARK: - ScanlineOverlay

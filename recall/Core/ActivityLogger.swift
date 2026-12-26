@@ -173,12 +173,6 @@ final class ActivityLogger {
         message.contains("HTTP 4") || message.contains("HTTP 5")
     }
 
-    nonisolated func logFromBackground(_ category: Entry.Category, _ message: String) {
-        Task { @MainActor in
-            self.log(category, message)
-        }
-    }
-
     func clear() {
         entries.removeAll()
     }

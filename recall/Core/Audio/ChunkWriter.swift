@@ -132,18 +132,4 @@ final class ChunkWriter {
     }
 
     // MARK: - Errors
-
-    enum ChunkWriterError: Error, LocalizedError {
-        case cannotAddInput
-        case startWritingFailed(Error?)
-
-        var errorDescription: String? {
-            switch self {
-            case .cannotAddInput:
-                return "Cannot add audio input to asset writer"
-            case .startWritingFailed(let error):
-                return "Asset writer failed to start: \(error?.localizedDescription ?? "unknown")"
-            }
-        }
-    }
 }

@@ -100,11 +100,6 @@ actor TelemetryBatchLedger {
         guard healthy else { throw Failure.storageUnreadable }
         return Set(rows.values.filter { $0.state == .pending }.flatMap(\.sampleIDs))
     }
-    func deliveredHealth() -> [Batch] { rows.values.filter { $0.state == .delivered && $0.healthIncluded && $0.healthDeliveryID != nil } }
-    func hasPending(sampleIDs: [UUID], healthIncluded: Bool) -> Bool {
-        let wanted = Set(sampleIDs)
-        return rows.values.contains { $0.state == .pending && $0.healthIncluded == healthIncluded && Set($0.sampleIDs) == wanted }
-    }
     func pendingBatch(sampleIDs: [UUID], healthIncluded: Bool) -> Batch? {
         let wanted = Set(sampleIDs)
         return rows.values.first { $0.state == .pending && $0.healthIncluded == healthIncluded && Set($0.sampleIDs) == wanted }
@@ -146,19 +141,6 @@ actor TelemetryBatchLedger {
         rows.values.first { $0.taskDescription == value && $0.state == .pending }
     }
 
-    func markDelivered(_ id: UUID) throws -> Batch? {
-        guard var row = rows[id], row.state == .pending else { return nil }
-        row.state = .delivered
-        var proposed = rows; proposed[id] = row
-        let delivered = proposed.values.filter { $0.state == .delivered }.sorted { $0.createdAt < $1.createdAt }
-        if delivered.count > 64 {
-            for old in delivered.prefix(delivered.count - 64) { proposed.removeValue(forKey: old.id) }
-        }
-        try persist(proposed); rows = proposed
-        if !row.requestFilePath.isEmpty { try? FileManager.default.removeItem(at: requestURL(row)) }
-        return row
-    }
-
     func recordOutcome(_ id: UUID, location: Bool, health: Bool) throws -> Batch? {
         guard var row = rows[id], row.state == .pending else { return nil }
         row.locationDelivered = row.locationDelivered || location
@@ -189,13 +171,6 @@ actor TelemetryBatchLedger {
         let file = requestURL(row)
         guard FileManager.default.fileExists(atPath: file.path) else { throw Failure.requestFileMissing }
         return file
-    }
-
-    func discard(_ id: UUID) throws {
-        guard let row = rows[id], row.state == .pending else { return }
-        var proposed = rows; proposed.removeValue(forKey: id)
-        try persist(proposed); rows = proposed
-        if !row.requestFilePath.isEmpty { try? FileManager.default.removeItem(at: requestURL(row)) }
     }
 
     private func requestURL(_ row: Batch) -> URL {

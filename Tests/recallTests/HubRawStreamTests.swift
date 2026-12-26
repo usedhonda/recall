@@ -75,4 +75,61 @@ final class HubRawStreamTests: XCTestCase {
         let delivered = await admission.batches.flatMap { $0 }
         XCTAssertEqual(delivered, [0, 1, 2, 3], "a refusal must not leave the route stuck")
     }
+
+    /// Nothing outside the stream calls `flush`: these cover the only ways a reading leaves it.
+    private func settled(_ admission: SlowAdmission, items count: Int, within limit: Duration = .seconds(5)) async throws -> [[Int]] {
+        let deadline = ContinuousClock.now + limit
+        while await admission.batches.reduce(0, { $0 + $1.count }) < count, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Long enough for a surplus flush to show itself.
+        try await Task.sleep(for: .milliseconds(150))
+        return await admission.batches
+    }
+
+    func testAppendedReadingsFlushThemselvesAsOneBatchAndSoDoLaterOnes() async throws {
+        let admission = SlowAdmission()
+        let stream = HubRawStream(flushDelay: .milliseconds(200)) { _, items in try await admission.admit(items) }
+        for value in 0..<3 { await stream.append(value, route: .gpsTrack) }
+        let atOnce = await admission.batches
+        XCTAssertTrue(atOnce.isEmpty, "readings wait so that they share one request")
+        let first = try await settled(admission, items: 3)
+        XCTAssertEqual(first, [[0, 1, 2]])
+
+        await stream.append(3, route: .gpsTrack)
+        let second = try await settled(admission, items: 4)
+        XCTAssertEqual(second, [[0, 1, 2], [3]])
+    }
+
+    func testARefusedBatchIsRetriedWithoutANewReading() async throws {
+        let admission = SlowAdmission(failures: 2)
+        let stream = HubRawStream(flushDelay: .milliseconds(100)) { _, items in try await admission.admit(items) }
+        await stream.append(1, route: .gpsTrack)
+        let delivered = try await settled(admission, items: 1)
+        XCTAssertEqual(delivered, [[1]])
+    }
+
+    func testAFullBatchDoesNotWaitAndNoBatchExceedsTheLimit() async throws {
+        let admission = SlowAdmission()
+        let stream = HubRawStream(flushDelay: .seconds(600)) { _, items in try await admission.admit(items) }
+        let limit = HubRawStream.maxItemsPerEvent
+        for value in 0..<(limit - 1) { await stream.append(value, route: .gpsTrack) }
+        try await Task.sleep(for: .milliseconds(150))
+        let early = await admission.batches
+        XCTAssertTrue(early.isEmpty)
+
+        await stream.append(limit - 1, route: .gpsTrack)
+        let full = try await settled(admission, items: limit)
+        XCTAssertEqual(full, [Array(0..<limit)], "the reading that fills the batch sends it")
+    }
+
+    func testWhatArrivesDuringAFullBatchGoesOutInTheNextOne() async throws {
+        let admission = SlowAdmission()
+        let stream = HubRawStream(flushDelay: .seconds(600)) { _, items in try await admission.admit(items) }
+        let limit = HubRawStream.maxItemsPerEvent
+        for value in 0...limit { await stream.append(value, route: .gpsTrack) }
+        let delivered = try await settled(admission, items: limit + 1)
+        XCTAssertEqual(delivered.flatMap { $0 }, Array(0...limit))
+        XCTAssertLessThanOrEqual(delivered.map(\.count).max() ?? 0, limit)
+    }
 }

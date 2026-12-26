@@ -31,7 +31,6 @@ enum RecallTheme {
         static let hudCaption = Font.system(size: 11, weight: .regular, design: .monospaced)
         static let hudMicro = Font.system(size: 9, weight: .medium, design: .monospaced)
         static let hudLarge = Font.system(size: 28, weight: .bold, design: .monospaced)
-        static let hudHero = Font.system(size: 28, weight: .black, design: .monospaced)
         static let hudData = Font.system(size: 10, weight: .regular, design: .monospaced)
         static let hudMeter = Font.system(size: 15, weight: .medium, design: .monospaced)
     }
@@ -73,52 +72,7 @@ extension View {
 
 // MARK: - HUD Card Glow Modifier
 
-struct HUDCardGlowModifier: ViewModifier {
-    var glowColor: Color
-    var isActive: Bool
-    @State private var glowing = false
-
-    func body(content: Content) -> some View {
-        content
-            .padding(12)
-            .background(RecallTheme.Colors.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .overlay(
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(
-                        isActive ? glowColor.opacity(glowing ? 0.8 : 0.3) : RecallTheme.Colors.border,
-                        lineWidth: 1
-                    )
-            )
-            .shadow(
-                color: isActive ? glowColor.opacity(glowing ? 0.3 : 0.1) : .clear,
-                radius: 8
-            )
-            .onChange(of: isActive) { _, active in
-                if active {
-                    withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
-                        glowing = true
-                    }
-                } else {
-                    withAnimation(.easeOut(duration: 0.3)) {
-                        glowing = false
-                    }
-                }
-            }
-            .onAppear {
-                if isActive {
-                    withAnimation(.easeInOut(duration: 1.0).repeatForever(autoreverses: true)) {
-                        glowing = true
-                    }
-                }
-            }
-    }
-}
-
 extension View {
-    func hudCardGlow(color: Color, isActive: Bool) -> some View {
-        modifier(HUDCardGlowModifier(glowColor: color, isActive: isActive))
-    }
 }
 
 // MARK: - HUD Section Header

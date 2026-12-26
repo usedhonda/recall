@@ -22,13 +22,16 @@ actor HubRawStream {
     }
 
     private let admission: Admission
+    private let flushDelay: Duration
     private var pending: [HubRecallRoute: Pending] = [:]
     private var lastFailureLogged: [HubRecallRoute: Date] = [:]
 
-    /// `admission` is replaceable so tests can hold a batch in flight.
-    init(admission: @escaping Admission = { route, items in
+    /// `admission` is replaceable so tests can hold a batch in flight, `flushDelay` so they do
+    /// not have to wait half a minute.
+    init(flushDelay: Duration = HubRawStream.flushDelay, admission: @escaping Admission = { route, items in
         try await HubRawEvent.admit(route: route, items: items, deleted: [], occurredAt: Date())
     }) {
+        self.flushDelay = flushDelay
         self.admission = admission
     }
 
@@ -40,7 +43,7 @@ actor HubRawStream {
         } else if pending[route]?.flushScheduled == false {
             pending[route]?.flushScheduled = true
             Task {
-                try? await Task.sleep(for: Self.flushDelay)
+                try? await Task.sleep(for: flushDelay)
                 await flush(route)
             }
         }
@@ -64,7 +67,7 @@ actor HubRawStream {
                 if pending[route]?.flushScheduled == false {
                     pending[route]?.flushScheduled = true
                     Task {
-                        try? await Task.sleep(for: Self.flushDelay)
+                        try? await Task.sleep(for: flushDelay)
                         await flush(route)
                     }
                 }
