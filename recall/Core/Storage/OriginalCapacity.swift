@@ -37,12 +37,6 @@ final class OriginalCapacity {
         }
     }
 
-    func canImportGlasses(bytes: Int64) async -> Bool {
-        guard let token = await reserveGlasses(bytes) else { return false }
-        releaseGlasses(token)
-        return true
-    }
-
     func reserveGlasses(_ bytes: Int64) async -> UUID? {
         let hub = HubDeliveryService.shared
         guard hub.isEnabled(.glassesOriginal) else { return UUID() }

@@ -19,7 +19,6 @@ final class RecordingViewModel {
     /// An ON from Control Center arrived before the scene handed over the container.
     private var onAwaitsContainer = false
     var isRecording: Bool { engine?.state == .recording }
-    var isListening: Bool { engine?.state == .listening }
     /// Recording lane is live. Explicitly false when no engine exists yet — a nil
     /// engine used to read as "active", so a silent launch showed the Audio toggle ON
     /// while nothing was recording, and toggling ON became a no-op.

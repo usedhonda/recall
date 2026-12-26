@@ -109,10 +109,6 @@ final class AudioSessionManager {
         }
     }
 
-    var currentSampleRate: Double {
-        session.sampleRate
-    }
-
     var isOtherAudioPlaying: Bool {
         session.isOtherAudioPlaying
     }
@@ -121,10 +117,6 @@ final class AudioSessionManager {
 
     var availableInputs: [AVAudioSessionPortDescription] {
         session.availableInputs ?? []
-    }
-
-    var currentInput: AVAudioSessionPortDescription? {
-        session.currentRoute.inputs.first
     }
 
     func setPreferredInput(_ port: AVAudioSessionPortDescription?) throws {

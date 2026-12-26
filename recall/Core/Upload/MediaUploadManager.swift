@@ -12,7 +12,6 @@ final class MediaUploadManager {
     private(set) var pendingCount = 0
     private(set) var uploadedCount = 0
     private(set) var failedCount = 0
-    private(set) var lastUploadProgress = ""
 
     private static let logger = Logger(subsystem: "com.recall", category: "MediaUploadManager")
     private static let maxBackoffSeconds: TimeInterval = 300

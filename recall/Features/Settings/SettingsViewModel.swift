@@ -135,14 +135,6 @@ final class SettingsViewModel {
         }
     }
 
-    var nowPlayingTitle: String? {
-        telemetry.nowPlayingManager.title
-    }
-
-    var nowPlayingArtist: String? {
-        telemetry.nowPlayingManager.artist
-    }
-
     // MARK: - Reactions
 
     var webReactionsEnabled: Bool {

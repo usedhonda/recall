@@ -433,31 +433,6 @@ struct RecordingView: View {
         }
     }
 
-    /// Plain-language summary of what the current tier does.
-    private func cadenceExplanation(_ cadence: LocationCadence) -> String {
-        switch cadence {
-        case .parked:
-            return "GPS coarse, sends every 5 min. Watching for:"
-        case .walking:
-            return "GPS full, sends on 20 m of movement. Watching for:"
-        case .fast:
-            return "GPS full, sends every 30 s. Watching for:"
-        }
-    }
-
-    @ViewBuilder
-    private func diagField(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label)
-                .font(RecallTheme.Fonts.hudMicro)
-                .foregroundStyle(RecallTheme.Colors.textLabel)
-            Text(value)
-                .font(RecallTheme.Fonts.hudCaption)
-                .foregroundStyle(RecallTheme.Colors.textPrimary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
     private func formatAge(_ seconds: TimeInterval) -> String {
         seconds < 60 ? "\(Int(seconds))s" : "\(Int(seconds / 60))m"
     }
@@ -467,14 +442,6 @@ struct RecordingView: View {
         case .parked: return "PARKED"
         case .walking: return "WALKING"
         case .fast: return "FAST"
-        }
-    }
-
-    private func gpsRateLabel(_ cadence: LocationCadence) -> String {
-        switch cadence {
-        case .parked: return "300s"
-        case .walking: return "20m / 300s"
-        case .fast: return "30s"
         }
     }
 
@@ -681,29 +648,6 @@ struct RecordingView: View {
         .buttonStyle(.plain)
     }
 
-    private func micIcon(for portType: AVAudioSession.Port?) -> String {
-        switch portType {
-        case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
-            return "headphones"
-        case .headsetMic, .headphones:
-            return "headphones"
-        case .usbAudio:
-            return "cable.connector"
-        default:
-            return "mic.fill"
-        }
-    }
-
-    private func shortMicName(_ name: String) -> String {
-        if name.count <= 8 { return name }
-        // Abbreviate long names
-        let words = name.split(separator: " ")
-        if words.count >= 2 {
-            return String(words[0].prefix(6))
-        }
-        return String(name.prefix(8))
-    }
-
     // MARK: - Telemetry Status Banner
 
     @ViewBuilder
@@ -711,16 +655,6 @@ struct RecordingView: View {
         // Suppressed during gateway plugin-loader outage (2026-05-03).
         // Restore once /api/telemetry route is back to avoid silently hiding real link issues.
         EmptyView()
-    }
-
-    private func telemetryStaleMinutes(at now: Date) -> TimeInterval {
-        let loc = telemetry.locationManager
-        guard let lastSuccess = loc.lastHttpAcceptedAt else {
-            // Never sent successfully — show stale if location has been enabled for > 1 min
-            guard loc.isUpdating else { return 0 }
-            return 5 // trigger banner immediately
-        }
-        return now.timeIntervalSince(lastSuccess) / 60
     }
 
     // MARK: - Upload Health Banner
@@ -802,24 +736,6 @@ struct RecordingView: View {
         case .listening: "LISTENING"
         case .recording: "RECORDING"
         case .paused: "PAUSED"
-        }
-    }
-
-    private var heroGlowOpacity: CGFloat {
-        switch viewModel.state {
-        case .idle: 0
-        case .listening: 0.3
-        case .recording: 0.6
-        case .paused: 0.2
-        }
-    }
-
-    private var heroGlowRadius: CGFloat {
-        switch viewModel.state {
-        case .idle: 0
-        case .listening: 4
-        case .recording: 8
-        case .paused: 3
         }
     }
 

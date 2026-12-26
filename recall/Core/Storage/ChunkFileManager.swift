@@ -11,8 +11,6 @@ actor ChunkFileManager {
         try? FileManager.default.createDirectory(at: chunksDirectory, withIntermediateDirectories: true)
     }
 
-    var chunksDirectoryURL: URL { chunksDirectory }
-
     func generateChunkURL(startedAt: Date) -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
@@ -34,28 +32,5 @@ actor ChunkFileManager {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let size = attrs[.size] as? Int64 else { return 0 }
         return size
-    }
-
-    func totalChunksSize() -> Int64 {
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: chunksDirectory, includingPropertiesForKeys: [.fileSizeKey]
-        ) else { return 0 }
-
-        return files.reduce(Int64(0)) { sum, url in
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            return sum + Int64(size)
-        }
-    }
-
-    func allChunkFiles() -> [URL] {
-        (try? FileManager.default.contentsOfDirectory(
-            at: chunksDirectory,
-            includingPropertiesForKeys: [.creationDateKey],
-            options: .skipsHiddenFiles
-        ))?.sorted {
-            let d1 = (try? $0.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
-            let d2 = (try? $1.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
-            return d1 < d2
-        } ?? []
     }
 }

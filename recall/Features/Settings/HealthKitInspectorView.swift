@@ -31,14 +31,6 @@ final class HealthKitInspectorViewModel {
         statusMessage = granted ? "Extended auth granted" : "Extended auth denied"
     }
 
-    func toggleExpansion(for identifier: String) {
-        if expandedIdentifiers.contains(identifier) {
-            expandedIdentifiers.remove(identifier)
-        } else {
-            expandedIdentifiers.insert(identifier)
-        }
-    }
-
     func loadExamplesIfNeeded(for identifier: String) async {
         guard sampleExamples[identifier] == nil else { return }
         sampleExamples[identifier] = await inspector.fetchSampleExamples(identifier: identifier)

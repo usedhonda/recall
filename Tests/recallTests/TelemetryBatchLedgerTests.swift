@@ -49,7 +49,11 @@ final class TelemetryBatchLedgerTests: XCTestCase {
         let protectedIDs = try await reopened.receiptProtectionIDs()
         XCTAssertEqual(protectedIDs, [id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: body.path))
-        _ = try await reopened.markDelivered(row.id)
+        let scheduled = await reopened.batch(forTaskDescription: row.id.uuidString)
+        XCTAssertEqual(scheduled?.id, row.id, "a relaunch finds the batch a finished task belongs to")
+        _ = try await reopened.recordOutcome(row.id, location: true, health: false)
+        let finished = await reopened.batch(forTaskDescription: row.id.uuidString)
+        XCTAssertNil(finished, "a second callback of the same task finds nothing to do")
         let remaining = await reopened.pending()
         XCTAssertTrue(remaining.isEmpty)
         let retiredIDs = try await reopened.receiptProtectionIDs()
@@ -210,4 +214,123 @@ final class TelemetryBatchLedgerTests: XCTestCase {
         XCTAssertEqual(roundTrip?.routeMetadataKnown, false)
     }
 
+    // MARK: - Rules of the ledger alone
+
+    private func makeLedger() throws -> (ledger: TelemetryBatchLedger, url: URL, body: URL) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("batches.json"), body = root.appendingPathComponent("body")
+        try Data("frozen".utf8).write(to: body)
+        return (TelemetryBatchLedger(url: url), url, body)
+    }
+
+    func testABatchOwesOnlyWhatItCarries() async throws {
+        let (ledger, url, body) = try makeLedger()
+        let location = try await ledger.create(sampleIDs: [UUID()], healthIncluded: false, requestFile: body)
+        XCTAssertFalse(location.locationDelivered); XCTAssertTrue(location.healthDelivered)
+        XCTAssertFalse(location.nowPlayingIncluded); XCTAssertTrue(location.routeMetadataKnown)
+        let health = try await ledger.create(sampleIDs: [], healthIncluded: true, requestFile: body)
+        XCTAssertTrue(health.locationDelivered); XCTAssertFalse(health.healthDelivered)
+
+        let refused = try await ledger.recordOutcome(location.id, location: false, health: true)
+        XCTAssertEqual(refused?.state, .pending)
+        // The answers arrive one at a time, also across a relaunch.
+        let both = try await ledger.create(sampleIDs: [UUID()], healthIncluded: true, requestFile: body)
+        _ = try await ledger.recordOutcome(both.id, location: false, health: true)
+        let complete = try await TelemetryBatchLedger(url: url).recordOutcome(both.id, location: true, health: false)
+        XCTAssertEqual(complete?.state, .delivered)
+    }
+
+    func testRowsWrittenBeforeTheDeliveryFlagsStillOweTheirContent() async throws {
+        let (ledger, url, body) = try makeLedger()
+        let location = try await ledger.create(sampleIDs: [UUID()], healthIncluded: false, requestFile: body)
+        let health = try await ledger.create(sampleIDs: [], healthIncluded: true, requestFile: body)
+        var stored = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [Any])
+        for index in stride(from: 1, to: stored.count, by: 2) {
+            var row = try XCTUnwrap(stored[index] as? [String: Any])
+            ["nowPlayingIncluded", "routeMetadataKnown", "locationDelivered", "healthDelivered"].forEach { row[$0] = nil }
+            stored[index] = row
+        }
+        try JSONSerialization.data(withJSONObject: stored).write(to: url)
+        let reopened = TelemetryBatchLedger(url: url)
+        let locationValue = await reopened.batch(id: location.id), healthValue = await reopened.batch(id: health.id)
+        let oldLocation = try XCTUnwrap(locationValue), oldHealth = try XCTUnwrap(healthValue)
+        XCTAssertFalse(oldLocation.locationDelivered); XCTAssertTrue(oldLocation.healthDelivered)
+        XCTAssertTrue(oldHealth.locationDelivered); XCTAssertFalse(oldHealth.healthDelivered)
+        XCTAssertFalse(oldLocation.nowPlayingIncluded)
+        XCTAssertFalse(oldLocation.routeMetadataKnown, "what an old row carried is unknown, not absent")
+    }
+
+    func testABatchIsReusedOnlyForTheSameContentWhileItIsPending() async throws {
+        let (ledger, _, body) = try makeLedger()
+        let first = UUID(), second = UUID()
+        let row = try await ledger.create(sampleIDs: [first, second], healthIncluded: false, requestFile: body)
+        let reordered = await ledger.pendingBatch(sampleIDs: [second, first], healthIncluded: false)
+        XCTAssertEqual(reordered?.id, row.id)
+        let withHealth = await ledger.pendingBatch(sampleIDs: [first, second], healthIncluded: true)
+        XCTAssertNil(withHealth)
+        let part = await ledger.pendingBatch(sampleIDs: [first], healthIncluded: false)
+        XCTAssertNil(part)
+        let overlap = await ledger.hasPendingOverlap(sampleIDs: [second, UUID()])
+        XCTAssertTrue(overlap)
+        let separate = await ledger.hasPendingOverlap(sampleIDs: [UUID()])
+        XCTAssertFalse(separate)
+
+        _ = try await ledger.recordOutcome(row.id, location: true, health: false)
+        let retired = await ledger.pendingBatch(sampleIDs: [first, second], healthIncluded: false)
+        XCTAssertNil(retired)
+        let released = await ledger.hasPendingOverlap(sampleIDs: [first])
+        XCTAssertFalse(released)
+        try await ledger.clearTaskDescription(row.id)
+        let again = try await ledger.recordOutcome(row.id, location: true, health: true)
+        XCTAssertNil(again, "a delivered batch has no second outcome")
+    }
+
+    func testTheRequestFileIsFoundBesideTheLedgerAfterTheContainerMoved() async throws {
+        let (ledger, url, body) = try makeLedger()
+        let moved = URL(fileURLWithPath: "/old-container/Documents").appendingPathComponent(body.lastPathComponent)
+        let row = try await ledger.create(sampleIDs: [UUID()], healthIncluded: false, requestFile: moved)
+        let found = try await ledger.ensureRequestFile(for: row)
+        XCTAssertEqual(found.path, url.deletingLastPathComponent().appendingPathComponent("body").path)
+        try FileManager.default.removeItem(at: body)
+        do { _ = try await ledger.ensureRequestFile(for: row); XCTFail("the body is gone") } catch {}
+    }
+
+    func testOnlyTheNewestDeliveredBatchesAreKept() async throws {
+        let (ledger, _, body) = try makeLedger()
+        let waiting = try await ledger.create(sampleIDs: [UUID()], healthIncluded: false, requestFile: body)
+        var delivered: [UUID] = []
+        for _ in 0..<66 {
+            let row = try await ledger.create(sampleIDs: [UUID()], healthIncluded: false, requestFile: body)
+            _ = try await ledger.recordOutcome(row.id, location: true, health: false)
+            delivered.append(row.id)
+        }
+        var kept: [UUID] = []
+        for id in delivered where await ledger.batch(id: id) != nil { kept.append(id) }
+        XCTAssertEqual(kept, Array(delivered.suffix(64)))
+        let owed = await ledger.pending()
+        XCTAssertEqual(owed.map(\.id), [waiting.id], "an undelivered batch never ages out")
+    }
+
+    func testOneHealthDeliveryKeepsOneHubIdentity() async throws {
+        let (ledger, _, _) = try makeLedger()
+        try await ledger.recordHubHealthPending(deliveryID: "d", fingerprint: "f", externalID: "hub")
+        try await ledger.recordHubHealthPending(deliveryID: "d", fingerprint: "f", externalID: "hub")
+        let rows = await ledger.pending()
+        XCTAssertEqual(rows.count, 1, "the same binding again is a retry")
+        XCTAssertEqual(rows.first?.healthDelivered, false)
+        XCTAssertEqual(rows.first?.locationDelivered, true)
+        XCTAssertEqual(rows.first?.healthIncluded, true)
+        XCTAssertEqual(rows.first?.nowPlayingIncluded, false)
+        for (fingerprint, external) in [("other", "hub"), ("f", "other")] {
+            do {
+                try await ledger.recordHubHealthPending(deliveryID: "d", fingerprint: fingerprint, externalID: external)
+                XCTFail("a delivery must not change what it stands for")
+            } catch {}
+        }
+        try await ledger.recordHubHealthPending(deliveryID: "next", fingerprint: "f", externalID: "hub-2")
+        let both = await ledger.pending()
+        XCTAssertEqual(both.count, 2)
+    }
 }
