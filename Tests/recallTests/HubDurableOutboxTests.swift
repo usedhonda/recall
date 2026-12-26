@@ -142,6 +142,8 @@ final class HubDurableOutboxTests: XCTestCase {
         try await box.enqueue(original)
         do { try await box.enqueue(event("one", value: 2)); XCTFail("immutable conflict") } catch {}
         try await box.acknowledge(responseData: response(original), externalID: original.externalID)
+        // The same answer again, as after a lost response, is not a mismatch.
+        try await box.acknowledge(responseData: response(original), externalID: original.externalID)
         try await box.enqueue(original)
         do { try await box.enqueue(event("one", value: 2)); XCTFail("tombstone conflict") } catch {}
         let lease = try await box.leaseNext(lane: "gps-delivery", duration: 1)
@@ -389,6 +391,12 @@ final class HubDurableOutboxTests: XCTestCase {
         do { try await box.enqueue(first); XCTFail("fixture is larger than reservation") } catch {
             XCTAssertEqual(error as? HubDurableOutbox.Failure, .laneFull)
         }
+
+        let exactPath = url()
+        defer { try? FileManager.default.removeItem(at: exactPath) }
+        let exact = try HubDurableOutbox(url: exactPath, budgets: ["audio-original": .init(
+            maxBytes: 100_000, maxItems: 8, maxTombstones: 8, maxOriginalBytes: Int64(first.originalByteLength))])
+        try await exact.enqueue(first)
     }
 
     func testConcurrentInstancesCannotOveradmitOrDoubleLease() async throws {
@@ -834,5 +842,61 @@ final class HubDurableOutboxTests: XCTestCase {
         XCTAssertEqual(receipt?.externalID, audio.externalID)
         let usage = try await box.usage().first { $0.lane == "audio-original" }
         XCTAssertNotNil(usage?.lastReceiptAt)
+    }
+
+    func testTheAdmittedHashIsKnownOnlyOnceTheHubAnswered() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let item = try event("one")
+        try await box.enqueue(item)
+        let pending = try await box.storedBodyHash(externalID: item.externalID)
+        XCTAssertNil(pending)
+        try await box.acknowledge(responseData: response(item), externalID: item.externalID)
+        let stored = try await box.storedBodyHash(externalID: item.externalID)
+        XCTAssertEqual(stored, SHA256.hash(data: item.encodedJSON).map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// A row is owed with its body or answered with its receipt. Anything else must stop, not be sent
+    /// or counted as delivered.
+    func testARowThatIsNeitherOwedNorAnsweredIsReportedAsCorrupt() async throws {
+        for damage in ["state=2", "body=NULL", "receipt=x'00'", "state=2, body=NULL", "state=7", "state=2, receipt=x'00'"] {
+            let path = url()
+            defer { try? FileManager.default.removeItem(at: path) }
+            let item = try event("one")
+            try await HubDurableOutbox(url: path, budgets: budgets()).enqueue(item)
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(db, "UPDATE hub_outbox_v1 SET \(damage)", nil, nil, nil), SQLITE_OK)
+            sqlite3_close(db)
+            let box = try HubDurableOutbox(url: path, budgets: budgets())
+            let result = await refusal { _ = try await box.contains(externalID: item.externalID) }
+            XCTAssertEqual(result, .corruptRecord, damage)
+        }
+    }
+
+    /// A write that did not happen must never look like an admission: the caller drops its copy.
+    func testALockedFileIsWaitedForBrieflyAndThenReported() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        _ = try await box.usage()
+        let item = try event("one")
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let refused = await refusal { try await box.enqueue(item) }
+        XCTAssertEqual(refused, .storage(SQLITE_BUSY))
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+        let stored = try await box.contains(externalID: item.externalID)
+        XCTAssertFalse(stored)
+
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        async let waiting: Void = box.enqueue(item)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+        try await waiting
     }
 }
