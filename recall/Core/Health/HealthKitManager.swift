@@ -80,6 +80,8 @@ final class HealthKitManager {
     /// came about a week apart (docs/healthkit.md); this leaves room for one missed batch.
     nonisolated static let historyDays = 14
     private var isSyncingRawSamples = false
+    /// Opened by the first raw sync; stays nil while the file cannot be read.
+    private var rawSampleLedger: HealthSampleLedgerStore?
     private var lastPostedFingerprint: String?
     private var lastPostedAt: Date?
     private var acknowledgedBackgroundHealthIDs = Set<String>()
@@ -1161,11 +1163,17 @@ final class HealthKitManager {
             floor = Date().addingTimeInterval(-TimeInterval(Self.historyDays) * 86400)
             defaults.set(floor, forKey: floorKey)
         }
-        let ledgerURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("health-sample-ledger.json")
-        var ledger = (try? Data(contentsOf: ledgerURL)).flatMap { try? JSONDecoder().decode(HealthSampleLedger.self, from: $0) }
-            ?? HealthSampleLedger()
-        ledger.prune(before: Date().addingTimeInterval(-40 * 86400))
+        if rawSampleLedger == nil {
+            do {
+                rawSampleLedger = try HealthSampleLedgerStore(url: HealthSampleLedgerStore.defaultURL,
+                                                              legacy: HealthSampleLedgerStore.legacyURL)
+            } catch {
+                Self.logHK("rawSamples: ledger unavailable, trying again next pass (\(error.localizedDescription))")
+                return
+            }
+        }
+        guard let ledger = rawSampleLedger else { return }
+        let cutoff = Date().addingTimeInterval(-40 * 86400)
         var sent = 0
         var withheld = 0
         for type in readTypes.compactMap({ $0 as? HKSampleType }).sorted(by: { $0.identifier < $1.identifier }) {
@@ -1178,28 +1186,24 @@ final class HealthKitManager {
                 // Switched off meanwhile: this page is not recorded as read, so it comes again
                 // once Health is back on.
                 guard isEnabled else { return }
-                var next = ledger
-                let news = next.news(items: page.items, deleted: page.deleted)
-                let encoded = news.items.compactMap { try? HubRawEvent.encoder.encode($0) }
-                if !encoded.isEmpty || !news.deleted.isEmpty {
-                    do {
+                let news: Int
+                do {
+                    news = try await ledger.record(items: page.items, deleted: page.deleted, prunedBefore: cutoff) { items, deleted in
+                        let encoded = items.compactMap { try? HubRawEvent.encoder.encode($0) }
+                        guard !encoded.isEmpty || !deleted.isEmpty else { return }
                         try await HubRawEvent.admit(route: .healthSamples, items: encoded,
-                                                    deleted: news.deleted, occurredAt: Date())
-                    } catch {
-                        Self.logHK("rawSamples \(type.identifier.shortHK): admission refused")
-                        return
+                                                    deleted: deleted, occurredAt: Date())
                     }
-                }
-                ledger = next
-                if page.count > 0, let data = try? JSONEncoder().encode(ledger) {
-                    try? data.write(to: ledgerURL, options: .atomic)
+                } catch {
+                    Self.logHK("rawSamples \(type.identifier.shortHK): page not recorded, it comes again (\(error.localizedDescription))")
+                    return
                 }
                 anchor = page.anchor
                 if let anchor, let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) {
                     defaults.set(data, forKey: key)
                 }
-                sent += news.items.count + news.deleted.count
-                withheld += page.count - news.items.count - news.deleted.count
+                sent += news
+                withheld += page.count - news
                 if page.count < HubRawStream.maxItemsPerEvent { break }
             }
         }
