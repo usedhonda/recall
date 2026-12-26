@@ -36,6 +36,8 @@ final class HealthSampleLedgerTests: XCTestCase {
         _ = ledger.news(items: [sample("a")], deleted: [])
         _ = ledger.news(items: [sample("b")], deleted: ["a"])
         XCTAssertEqual(ledger.news(items: [], deleted: ["b"]).deleted, ["a"])
+        // Hub dropped it, so the same reading coming back is news again.
+        XCTAssertEqual(ledger.news(items: [sample("c")], deleted: []).items.map(\.uuid), ["c"])
     }
 
     func testPruningForgetsOldSamplesOnly() {
@@ -102,8 +104,11 @@ final class HealthSampleLedgerTests: XCTestCase {
         XCTAssertEqual(admitted, [], "a rewrite is still recognised")
         admitted = try await record(store, deleted: ["a2", "a3"])
         XCTAssertEqual(admitted, ["-a"], "Hub is told about the uuid it holds")
-        admitted = try await record(store, [sample("c", value: 72)])
-        XCTAssertEqual(admitted, ["c"])
+        for name in ["c", "d", "e"] {
+            store = try HealthSampleLedgerStore(url: url)
+            admitted = try await record(store, [sample(name, text: name)])
+            XCTAssertEqual(admitted, [name])
+        }
         XCTAssertEqual(try HealthSampleLedgerStore(url: url).ledger, store.ledger)
     }
 
