@@ -333,4 +333,17 @@ final class TelemetryBatchLedgerTests: XCTestCase {
         let both = await ledger.pending()
         XCTAssertEqual(both.count, 2)
     }
+
+    func testAHealthOnlyLookupNeverReturnsABatchThatAlsoCarriesPositions() async throws {
+        let (ledger, _, body) = try makeLedger()
+        _ = try await ledger.create(sampleIDs: [UUID()], healthIncluded: true, healthDeliveryID: "d", requestFile: body)
+        _ = try await ledger.create(sampleIDs: [UUID()], healthIncluded: false, requestFile: body)
+        let mixed = await ledger.pendingHealth(deliveryID: "d")
+        XCTAssertNil(mixed)
+        let healthOnly = try await ledger.create(sampleIDs: [], healthIncluded: true, healthDeliveryID: "d", requestFile: body)
+        let found = await ledger.pendingHealth(deliveryID: "d")
+        XCTAssertEqual(found?.id, healthOnly.id)
+        let other = await ledger.pendingHealth(deliveryID: "e")
+        XCTAssertNil(other)
+    }
 }

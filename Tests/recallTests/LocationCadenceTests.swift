@@ -155,4 +155,44 @@ final class LocationCadenceTests: XCTestCase {
         XCTAssertTrue(decide(fresh, nil, 1) == (false, false))
         XCTAssertTrue(decide(fresh, 1, nil) == (false, false))
     }
+
+    /// The documented limits themselves, where a changed comparison would show first.
+    func testEveryLimitBelongsToTheSideItsDocumentationNames() {
+        XCTAssertEqual(LocationCadencePolicy.trustedSpeed(fixSpeed: 0, horizontalAccuracy: 0), 0)
+        XCTAssertEqual(LocationCadencePolicy.trustedSpeed(fixSpeed: 3, horizontalAccuracy: 50), 3)
+        XCTAssertNil(LocationCadencePolicy.trustedSpeed(fixSpeed: 3, horizontalAccuracy: 50.1))
+
+        func tier(_ speed: Double?, quietFor seconds: TimeInterval) -> LocationCadence {
+            LocationCadencePolicy.tier(speed: speed, motionSaysMoving: false, secondsSinceLastMovement: seconds)
+        }
+        XCTAssertEqual(tier(5, quietFor: 999), .fast)
+        XCTAssertEqual(tier(0.7, quietFor: 999), .walking)
+        XCTAssertEqual(tier(nil, quietFor: 119), .walking)
+        XCTAssertEqual(tier(nil, quietFor: 120), .parked)
+
+        XCTAssertTrue(LocationCadencePolicy.shouldRestartStarvedUpdates(
+            cadence: .walking, probing: false, departureActive: false, kickActive: false,
+            secondsSinceLastFix: 90, starvedAfter: 90))
+
+        let opened = Date(timeIntervalSince1970: 1_800_000_000)
+        func decide(_ previous: Double, _ sent: Double) -> (suppressSend: Bool, closeProbe: Bool) {
+            LocationCadencePolicy.probeFixDecision(fixAt: opened, probeStartedAt: opened,
+                distanceFromPreviousGood: previous, distanceFromLastSent: sent, threshold: 20)
+        }
+        XCTAssertTrue(decide(19, 19) == (true, true), "a fix taken as the probe opens closes it")
+        XCTAssertTrue(decide(20, 1) == (false, false))
+        XCTAssertTrue(decide(1, 20) == (false, false))
+    }
+
+    func testANewDepartureStartsWithoutTheLastOnesHistory() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var window = LocationDepartureWindow()
+        window.start(at: start)
+        XCTAssertTrue(window.isActive(at: start))
+        window.noteSent(fixAt: start.addingTimeInterval(1), now: start.addingTimeInterval(2))
+        let next = start.addingTimeInterval(600)
+        XCTAssertTrue(window.start(at: next))
+        XCTAssertNil(window.lastSentFixAt)
+        XCTAssertFalse(window.immediateAttemptUsed)
+    }
 }

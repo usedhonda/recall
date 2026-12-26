@@ -109,6 +109,11 @@ final class HealthSampleLedgerTests: XCTestCase {
             admitted = try await record(store, [sample(name, text: name)])
             XCTAssertEqual(admitted, [name])
         }
+        // Later pages of one run must not land on rows an earlier run left.
+        for name in ["f", "g", "h"] {
+            admitted = try await record(store, [sample(name, text: name)])
+            XCTAssertEqual(admitted, [name])
+        }
         XCTAssertEqual(try HealthSampleLedgerStore(url: url).ledger, store.ledger)
     }
 

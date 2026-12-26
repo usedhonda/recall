@@ -118,8 +118,16 @@ final class HubRawStreamTests: XCTestCase {
         let early = await admission.batches
         XCTAssertTrue(early.isEmpty)
 
-        // The last of these arrives while the full batch is in flight.
-        for value in (limit - 1)...limit { await stream.append(value, route: .gpsTrack) }
+        await stream.append(limit - 1, route: .gpsTrack)
+        let full = try await settled(admission, items: limit)
+        XCTAssertEqual(full, [Array(0..<limit)], "the reading that fills the batch sends it")
+    }
+
+    func testWhatArrivesDuringAFullBatchGoesOutInTheNextOne() async throws {
+        let admission = SlowAdmission()
+        let stream = HubRawStream(flushDelay: .seconds(600)) { _, items in try await admission.admit(items) }
+        let limit = HubRawStream.maxItemsPerEvent
+        for value in 0...limit { await stream.append(value, route: .gpsTrack) }
         let delivered = try await settled(admission, items: limit + 1)
         XCTAssertEqual(delivered.flatMap { $0 }, Array(0...limit))
         XCTAssertLessThanOrEqual(delivered.map(\.count).max() ?? 0, limit)
