@@ -434,20 +434,36 @@ final class HealthKitManager {
         }
         isSkippingForLock = false
 
-        await syncRawSamples()
+        await readAndSend(
+            sync: { await self.syncRawSamples() },
+            aggregate: { await self.aggregateHealthPayload(from: start, to: end) },
+            send: { await self.sendSummary($0, from: start, to: end) }
+        )
+    }
+
+    func readAndSend(
+        sync: @MainActor () async -> Void,
+        aggregate: @MainActor () async -> HealthPayload,
+        send: @MainActor (HealthPayload) async -> Void
+    ) async {
+        await sync()
         guard isEnabled else { return }
 
         totalQueries += 1
         lastQueryAt = Date()
         lastSendResult = .sending
 
-        let payload = await aggregateHealthPayload(from: start, to: end)
+        let payload = await aggregate()
         // Switched off while the store was being read: no new send starts.
         guard isEnabled else {
             lastSendResult = .none
             return
         }
 
+        await send(payload)
+    }
+
+    private func sendSummary(_ payload: HealthPayload, from start: Date, to end: Date) async {
         let isBackground = UIApplication.shared.applicationState != .active
         ActivityLogger.shared.log(.health, "Queried \(start.formatted(.dateTime.hour().minute()))–\(end.formatted(.dateTime.hour().minute())) [\(isBackground ? "bg" : "fg")] records=\(payload.records.count)")
 
