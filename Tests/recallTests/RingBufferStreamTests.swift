@@ -21,6 +21,22 @@ final class RingBufferStreamTests: XCTestCase {
         XCTAssertEqual(heard, (0..<370).map(Float.init))
     }
 
+    func testResetDiscardsOldAudioWithoutRewindingTheReader() {
+        let buffer = RingBuffer(capacity: 4)
+        buffer.write([1, 2, 3, 4, 5])
+        let cursor = buffer.totalWritten
+        buffer.reset()
+
+        XCTAssertEqual(buffer.count, 0)
+        XCTAssertTrue(buffer.readLast(4).samples.isEmpty)
+        buffer.write([6, 7])
+        let resumed = buffer.readAfter(cursor)
+        XCTAssertEqual(resumed.samples, [6, 7])
+        XCTAssertEqual(resumed.nextIndex, cursor + 2)
+        XCTAssertEqual(resumed.skipped, 0)
+        XCTAssertEqual(buffer.readLast(4).samples, [6, 7])
+    }
+
     func testNothingNewMeansNothingRead() {
         let buffer = RingBuffer(capacity: 100)
         buffer.write([1, 2, 3])
