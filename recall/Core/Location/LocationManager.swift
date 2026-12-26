@@ -320,7 +320,19 @@ final class LocationManager: NSObject {
         startAnchorRegions()
     }
 
+    typealias SendLocation = @MainActor (LocationPayload) async -> LocationSendResult
+
     private func handleLocationUpdate(_ location: CLLocation) async {
+        await handleLocationUpdate(location, append: {
+            await HubRawStream.shared.append($0, route: .gpsTrack)
+        }, send: { await TelemetryService.shared.sendLocation($0) })
+    }
+
+    func handleLocationUpdate(
+        _ location: CLLocation,
+        append: @MainActor (LocationSample) async -> Void,
+        send: SendLocation
+    ) async {
         // A fix already on its way when the stream was switched off must not bring the
         // position back. The saved switch decides, not `isEnabled`: after a background
         // relaunch the first fix can arrive before `restoreSettings()` has run.
@@ -343,7 +355,7 @@ final class LocationManager: NSObject {
         // A newer fix accepted during an await below replaces lastGoodFixId, and OFF clears it;
         // the id sent (or queued) with this fix must stay this fix's own.
         let fixId = lastGoodFixId
-        await HubRawStream.shared.append(LocationSample(from: location, fixId: fixId), route: .gpsTrack)
+        await append(LocationSample(from: location, fixId: fixId))
 
         // Switched off meanwhile: no new send starts.
         guard AppSettings.shared.locationEnabled else { return }
@@ -366,7 +378,7 @@ final class LocationManager: NSObject {
 
             totalAttemptedSends += 1
             lastAttemptAt = Date()
-            let result = await TelemetryService.shared.sendLocation(payload)
+            let result = await send(payload)
             lastSendResult = result
             if case .sent(_, let received, _, _) = result {
                 totalSuccessfulSends += 1
@@ -397,7 +409,7 @@ final class LocationManager: NSObject {
 
             totalAttemptedSends += 1
             lastAttemptAt = Date()
-            let result = await TelemetryService.shared.sendLocation(payload)
+            let result = await send(payload)
             lastSendResult = result
 
             if case .sent(_, let received, _, _) = result {
@@ -931,14 +943,21 @@ final class LocationManager: NSObject {
             locationManager.distanceFilter = kCLDistanceFilterNone
         }
 
+        scheduleHeartbeat(for: location, isInForeground: UIApplication.shared.applicationState == .active)
+    }
+
+    @discardableResult
+    func scheduleHeartbeat(
+        for location: CLLocation, isInForeground: Bool,
+        send: @escaping SendLocation = { await TelemetryService.shared.sendLocation($0) }
+    ) -> Task<Void, Never> {
         let quality = qualityFor(location)
         let fixId = lastGoodFixId
-        let isInForeground = UIApplication.shared.applicationState == .active
 
         sendReservedAt = Date()
         if isInForeground {
             let payload = LocationPayload(from: location, quality: quality, fixId: fixId)
-            Task {
+            return Task {
                 defer {
                     self.sendReservedAt = nil
                     ServerHealthMonitor.shared.heartbeatSent()
@@ -947,7 +966,7 @@ final class LocationManager: NSObject {
                 guard AppSettings.shared.locationEnabled else { return }
                 self.totalAttemptedSends += 1
                 self.lastAttemptAt = Date()
-                let result = await TelemetryService.shared.sendLocation(payload)
+                let result = await send(payload)
                 self.lastSendResult = result
                 if case .sent(_, let received, _, _) = result {
                     self.totalSuccessfulSends += 1
@@ -967,7 +986,7 @@ final class LocationManager: NSObject {
         } else {
             // BG heartbeat: try direct send first, fallback to queue
             let payload = LocationPayload(from: location, quality: quality, fixId: fixId)
-            Task {
+            return Task {
                 defer {
                     self.sendReservedAt = nil
                     ServerHealthMonitor.shared.heartbeatSent()
@@ -976,7 +995,7 @@ final class LocationManager: NSObject {
                 guard AppSettings.shared.locationEnabled else { return }
                 self.totalAttemptedSends += 1
                 self.lastAttemptAt = Date()
-                let result = await TelemetryService.shared.sendLocation(payload)
+                let result = await send(payload)
                 self.lastSendResult = result
 
                 if case .sent(_, let received, _, _) = result {
