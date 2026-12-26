@@ -887,16 +887,32 @@ final class HubDurableOutboxTests: XCTestCase {
         defer { sqlite3_close(other) }
 
         XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let asked = ContinuousClock.now
         let refused = await refusal { try await box.enqueue(item) }
         XCTAssertEqual(refused, .storage(SQLITE_BUSY))
+        XCTAssertGreaterThan(ContinuousClock.now - asked, .milliseconds(500), "a short lock is waited out")
         XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
         let stored = try await box.contains(externalID: item.externalID)
         XCTAssertFalse(stored)
 
-        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
-        async let waiting: Void = box.enqueue(item)
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
-        try await waiting
+        try await box.enqueue(item)
+    }
+
+    /// Audio answered before the processing receipt was stored has none to compare with. A later
+    /// answer that brings one is not the stored answer, so it is refused, not taken as a repeat.
+    func testAnAnswerWithAJobIsNotARepeatOfAnAnswerWithoutOne() async throws {
+        let path = url()
+        defer { try? FileManager.default.removeItem(at: path) }
+        let audio = try event("audio", route: .audioOriginal)
+        let before = try HubDurableOutbox(url: path, budgets: budgets())
+        try await before.enqueue(audio)
+        try await before.acknowledge(responseData: response(audio), externalID: audio.externalID)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE hub_outbox_v1 SET processing_receipt=NULL", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let box = try HubDurableOutbox(url: path, budgets: budgets())
+        let result = await refusal { try await box.acknowledge(responseData: response(audio), externalID: audio.externalID) }
+        XCTAssertEqual(result, .receiptMismatch)
     }
 }

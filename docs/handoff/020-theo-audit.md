@@ -14,7 +14,7 @@
 
 | # | Measure | Earlier claim | What the audit found | Now |
 | --- | --- | --- | --- | --- |
-| 01 | Ten times faster | 77x, from a Python table with batched answers | Not applicable: the app leases one row, sends one request and stores one receipt. On the real classes the health ledger was the outlier. | Done here |
+| 01 | Ten times faster | 77x, from a Python table with batched answers | Not applicable: the app leases one row, sends one request and stores one receipt. On the real classes the health ledger was the outlier. | Changed and tested here, effect on the phone open |
 | 02 | Rework into tests and AI tasks | Regression tests and a rubric | The three `StreamOffRaceTests` are real. The rubric was scored only by its author. | Tests done, AI evaluation open |
 | 03 | Keep and search AI history | `git log` search | That searches commits, not conversations. | Search done here, retention needs the owner |
 | 04 | Waiting time | Queue delay of the task tool | Tool time was never measured. | Done here |
@@ -51,7 +51,7 @@ Six reports, 2026-12-13 to 12-20, matched to the symbols of the build that wrote
   this audit (`4d9c12e`).
 - Three disk reports, each over 1 GB in a day: the ring history was 71 and 77 of about 100 samples in the
   two largest. Fixed before this audit (`ee3b713`). Next were the outbox, the health ledger (measure 01)
-  and a file of finished uploads that was rewritten empty on every queue pass (fixed here).
+  and a file of finished uploads that was rewritten empty on every queue pass (fixed here, not yet on the phone).
 
 No new report since the 2026-12-23 deployment. Three days without one is not proof.
 `telemetry_upload.log` on the phone is 32 MB and has no rotation; it is reported here, not changed.
@@ -64,7 +64,8 @@ remote calls and git; builds and tests take 787 s.
 
 The pure logic tests now run on the Mac without an app build: nine files in 42 s on a machine with a load
 average near 100 (`scripts/mutation-sweep.py --baseline`). SwiftPM did not finish building one of those
-files in two minutes at a similar load, so the script calls the compiler directly.
+files in two minutes at a similar load, so the script calls the compiler directly. Same class, both already
+built once: `JumpGateTests` takes 2.0 s this way and 23.8 s through the simulator.
 
 ### 08: open pull requests
 
@@ -75,15 +76,17 @@ files in two minutes at a similar load, so the script calls the compiler directl
 - #11 conflicts and its fixture no longer compiles against `main`, which already guards stopped captures by
   generation. One of its scenarios has no test on `main`: a tail of 0, 0.25, 2 and 4 seconds at the moment of
   a stop. Check that before retiring it.
-- All of #15, #16, #20, #21, #22 and #23 merge cleanly with this branch.
+- All of #15, #16, #20, #21, #22 and #23 merge cleanly with this branch, and none of the files they change
+  uses a declaration removed here. The joint build of #15 and #16 predates that removal.
 
 ### 09: mutation sweep
 
 `scripts/mutation-sweep.py` changes one operator, constant or statement at a time and runs the tests that
-should notice. Of 599 changes, 458 are caught,
-75 do not compile and 66 survive. Each survivor is listed in the script with its reason: most change
-nothing a caller can see, a few (locks between threads, a power loss, the app's own delivery service)
-cannot be judged by unit tests. The script fails on any survivor that is not listed.
+should notice. Of 599 changes, 457 are caught and
+75 do not compile. 67 survive, each listed in the script with its reason: 47 change nothing a caller can
+see, 14 matter but cannot be shown by a unit test on the Mac (locks between threads, a power loss, the app's
+own delivery service), and 6 are exact limits left untested. The script fails on any other survivor. The
+whole run takes six minutes.
 
 What had no test, and has one now:
 
@@ -96,6 +99,11 @@ What had no test, and has one now:
 - The departure window: the late result of an earlier fix leaves the current one alone.
 - The delivery ledger: what a batch owes, retention of 64, one identity for each health delivery.
 - The health ledger: deletion followed by the same reading, and later pages after a reopen.
+
+## Records this replaces
+
+- `019-theo-experiments.md` (#23): its 77x for measure 01 and its 91% for measure 06 do not hold, as above.
+- #21: its description still calls the work incomplete, although its last commit finished it.
 
 ## Decisions
 
@@ -128,7 +136,8 @@ What had no test, and has one now:
 
 ## Commands run
 
-- Simulator (iPhone 15, iOS 17.5): the full `recallTests` target passes, 236 tests.
+- Simulator (iPhone 15, iOS 17.5): the full `recallTests` target passes, 237 tests; the tests that
+  depend on timing also pass 20 times in a row.
 - `scripts/check-contract.sh`: PASS. `Package.resolved` is unchanged.
 - `scripts/mutation-sweep.py`: see measure 09.
 - Not verified: anything on the phone. This change is not installed there.

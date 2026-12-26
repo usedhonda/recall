@@ -53,52 +53,56 @@ STUBS = """import Foundation
 """
 # Test methods that use types which need the app are left out, so they cannot catch a mutant here.
 NEEDS_APP = re.compile(r"LocationQueueCoding|LocationSample|Telemetry(Sample|Uploader|Response|CallbackState)\b|HubDeliveryService\.|UsageGapTracker")
-# (file, words of the original line, words of the mutated line) -> why no test can or need notice.
+# Survivors that were looked at, by what they mean:
+#   same      nothing outside the code can tell the difference
+#   unjudged  it matters, but a unit test on the Mac cannot show it
+#   edge      an exact limit no test pins, because one step more or less does no harm
+# (kind, file, words of the original line, words of the mutated line, reason)
 ACCEPTED = [
-    ("RingBuffer.swift", "lock.lock()", "_ = 0", "a race, not a result: no unit test can force it"),
-    ("RingBuffer.swift", "if count >= capacity", ">", "an exactly full block ends the same on either path"),
-    ("RingBuffer.swift", "if count <= spaceToEnd", "<", "a block that just fits wraps by zero samples"),
-    ("RingBuffer.swift", "if startIndex + available <= capacity", "<", "a block that just fits wraps by zero samples"),
-    ("RingBuffer.swift", "guard wanted > 0", "", "reading nothing returns nothing without the shortcut"),
-    ("RingBuffer.swift", "guard available > 0", ">=", "reading nothing returns nothing without the shortcut"),
-    ("RingBuffer.swift", "writeIndex = 0", "_ = 0", "after a reset the start position is not visible"),
-    ("JumpGate.swift", "guard speed > maxSpeed", ">=", "a computed speed never equals the limit"),
-    ("HealthSampleLedger.swift", "row: Int64(index) + 1", "- 1", "imported row numbers only have to be distinct"),
-    ("HubRawStream.swift", "try await HubRawEvent.admit(", "_ = 0", "needs the app's delivery service; not judged here"),
-    ("HubRawStream.swift", "HubDeliveryService.shared.isEnabled", "_ = 0", "needs the app's delivery service; not judged here"),
-    ("HubRawStream.swift", "flushScheduled = true", "", "surplus timers find nothing to send"),
-    ("HubRawStream.swift", "noteFailure(route)", "_ = 0", "log only"),
-    ("HubRawStream.swift", "lastFailureLogged[route]", "", "log only"),
-    ("TelemetryBatchLedger.swift", "location: true, health: true", "location: false", "a Hub-only row carries no positions"),
-    ("TelemetryBatchLedger.swift", "$0.createdAt < $1.createdAt", "<=", "two batches never share a creation time"),
-    ("TelemetryBatchLedger.swift", "delivered.count > 64", ">=", "at 64 the surplus is empty"),
-    ("TelemetryBatchLedger.swift", "guard !row.requestFilePath.isEmpty", "_ = 0", "the file check below refuses it too"),
-    ("HubDurableOutbox.swift", "PRAGMA synchronous=FULL", "_ = 0", "only a power loss shows it; not judged here"),
-    ("HubDurableOutbox.swift", "PRAGMA temp_store=MEMORY", "_ = 0", "speed only"),
-    ("HubDurableOutbox.swift", "sqlite3_close(handle)", "_ = 0", "a leak after a failed open"),
-    ("HubDurableOutbox.swift", "maximumEncodedJSONBytes", " < ", "the last byte of the contract's largest body"),
-    ("HubDurableOutbox.swift", "externalOriginalBytes <= budget.maxBytes,", " < ", "a row needs room of its own, so the next line refuses it"),
-    ("HubDurableOutbox.swift", " bytes <= budget.maxBytes - externalOriginalBytes,", "", "the whole sum is checked below; this stops an overflow"),
-    ("HubDurableOutbox.swift", "reservations <= budget.maxBytes - ", "", "the whole sum is checked below; this stops an overflow"),
-    ("HubDurableOutbox.swift", "other <= budget.maxBytes - ", "", "the whole sum is checked below; this stops an overflow"),
-    ("HubDurableOutbox.swift", "guard version != totalsVersion", "_ = 0", "counts again, more slowly"),
-    ("HubDurableOutbox.swift", "totalsVersion = version", "_ = 0", "counts again, more slowly"),
-    ("HubDurableOutbox.swift", "pendingIndexRequested", "", "asks again for an index that exists"),
-    ("HubDurableOutbox.swift", "priorProcessing == nil && processing == nil", "", "a lane has processing receipts always or never"),
-    ("HubDurableOutbox.swift", "<= 3072", "", "validated receipts have fixed sizes far below it"),
-    ("HubDurableOutbox.swift", "capBytes > 0", ">=", "a budget is never zero"),
-    ("HubDurableOutbox.swift", "guard count > 0 else { return (nil, nil, 0) }", "", "no refusals give the same answer below"),
-    ("HubDurableOutbox.swift", "key.utf8.count <= 256", " < 256", "the last byte of the longest key"),
-    ("HubDurableOutbox.swift", "if bytes > 0 { try refreshTotals() }", ">=", "counts once more, no other effect"),
-    ("HubDurableOutbox.swift", "budget.maxBytes * 7 / 10", " > ", "one byte of a threshold that is not exact"),
-    ("HubDurableOutbox.swift", "try refreshTotals()", "_ = 0", "the totals are counted on the first read instead"),
-    ("HubDurableOutbox.swift", "omittingEmptySubsequences: false", "true", "no part of an identity is empty"),
-    ("HubDurableOutbox.swift", "guard parts.count == 4", "_ = 0", "every row of the lane has this form"),
-    ("HubDurableOutbox.swift", 'String(repeating: "="', "", "an encoded UUID needs no padding"),
-    ("HubDurableOutbox.swift", "totalsVersion = countedAt", "_ = 0", "needs another process to write between two statements"),
-    ("HubDurableOutbox.swift", "guard code == SQLITE_OK else { throw Failure.storage(code) }", "_ = 0", "binding fails only when memory runs out"),
-    ("HubDurableOutbox.swift", "reason.utf8.count <= 64", ".count < 64", "the last byte of the longest name"),
+    ("unjudged", "RingBuffer.swift", "lock.lock()", ["_ = 0"], "a race: no unit test can force it"),
+    ("same", "RingBuffer.swift", "if count >= capacity", ["count > capacity"], "an exactly full block ends the same on either path"),
+    ("same", "RingBuffer.swift", "if count <= spaceToEnd", ["count < space"], "a block that just fits wraps by zero samples"),
+    ("same", "RingBuffer.swift", "if startIndex + available <= capacity", ["available < cap"], "a block that just fits wraps by zero samples"),
+    ("same", "RingBuffer.swift", "guard wanted > 0", ["wanted >= 0", "_ = 0"], "reading nothing returns nothing without the shortcut"),
+    ("same", "RingBuffer.swift", "guard available > 0", ["available >= 0"], "reading nothing returns nothing without the shortcut"),
+    ("same", "RingBuffer.swift", "writeIndex = 0", ["_ = 0"], "after a reset the start position is not visible"),
+    ("edge", "JumpGate.swift", "guard speed > maxSpeed", ["speed >= maxSpeed"], "a computed speed does not land on the limit"),
+    ("same", "HealthSampleLedger.swift", "row: Int64(index) + 1", ["Int64(index) - 1"], "imported row numbers only have to be distinct"),
+    ("unjudged", "HubRawStream.swift", "try await HubRawEvent.admit(", ["_ = 0"], "needs the app's delivery service"),
+    ("unjudged", "HubRawStream.swift", "HubDeliveryService.shared.isEnabled", ["_ = 0"], "needs the app's delivery service"),
+    ("same", "HubRawStream.swift", "flushScheduled = true", ["flushScheduled = false", "_ = 0"], "surplus timers find nothing to send"),
+    ("same", "HubRawStream.swift", "noteFailure(route)", ["_ = 0"], "log only"),
+    ("same", "HubRawStream.swift", "lastFailureLogged[route]", ["<= 3600", "_ = 0"], "log only"),
+    ("same", "TelemetryBatchLedger.swift", "location: true, health: true", ["location: false"], "a Hub-only row carries no positions"),
+    ("same", "TelemetryBatchLedger.swift", "$0.createdAt < $1.createdAt", ["$0.createdAt <= $1"], "two batches never share a creation time"),
+    ("same", "TelemetryBatchLedger.swift", "delivered.count > 64", ["count >= 64"], "at 64 the surplus is empty"),
+    ("same", "TelemetryBatchLedger.swift", "guard !row.requestFilePath.isEmpty", ["_ = 0"], "the file check below refuses it too"),
+    ("unjudged", "HubDurableOutbox.swift", "PRAGMA synchronous=FULL", ["_ = 0"], "only a power loss shows it"),
+    ("same", "HubDurableOutbox.swift", "PRAGMA temp_store=MEMORY", ["_ = 0"], "speed only"),
+    ("unjudged", "HubDurableOutbox.swift", "sqlite3_close(handle)", ["_ = 0"], "a leak after a failed open"),
+    ("edge", "HubDurableOutbox.swift", "<= HubProducerContract.maximumEncodedJSONBytes", ["< HubProducer"], "the last byte of the contract's largest body"),
+    ("same", "HubDurableOutbox.swift", "externalOriginalBytes <= budget.maxBytes,", ["externalOriginalBytes < budget"], "a row needs room of its own, so the next line refuses it"),
+    ("same", "HubDurableOutbox.swift", " bytes <= budget.maxBytes - externalOriginalBytes,", [" bytes < budget", "maxBytes + external"], "the whole sum is checked below; this stops an overflow"),
+    ("same", "HubDurableOutbox.swift", "reservations <= budget.maxBytes - ", ["maxBytes + external", "Bytes + bytes,"], "the whole sum is checked below; this stops an overflow"),
+    ("same", "HubDurableOutbox.swift", "other <= budget.maxBytes - ", ["other < budget", "maxBytes + external", "Bytes + bytes,"], "the whole sum is checked below; this stops an overflow"),
+    ("same", "HubDurableOutbox.swift", "guard version != totalsVersion", ["_ = 0"], "counts again, more slowly"),
+    ("same", "HubDurableOutbox.swift", "totalsVersion = version", ["_ = 0"], "counts again, more slowly"),
+    ("same", "HubDurableOutbox.swift", "try refreshTotals()", ["_ = 0"], "the totals are counted on the first read instead"),
+    ("same", "HubDurableOutbox.swift", "if bytes > 0 { try refreshTotals() }", ["bytes >= 0"], "counts once more, no other effect"),
+    ("unjudged", "HubDurableOutbox.swift", "totalsVersion = countedAt", ["_ = 0"], "needs another process to write between two statements"),
+    ("same", "HubDurableOutbox.swift", "pendingIndexRequested", ["= false", "_ = 0"], "asks again for an index that exists"),
+    ("same", "HubDurableOutbox.swift", "<= 3072", ["< 3072", "encoded.count - (", "_ = 0"], "validated receipts have fixed sizes far below it"),
+    ("same", "HubDurableOutbox.swift", "capBytes > 0", ["capBytes >= 0"], "a budget is never zero"),
+    ("same", "HubDurableOutbox.swift", "guard count > 0 else { return (nil, nil, 0) }", ["count >= 0", "_ = 0"], "no refusals give the same answer below"),
+    ("edge", "HubDurableOutbox.swift", "key.utf8.count <= 256", ["count < 256"], "the last byte of the longest key"),
+    ("edge", "HubDurableOutbox.swift", "budget.maxBytes * 7 / 10", ["used > budget"], "one byte of a threshold that is not exact"),
+    ("edge", "HubDurableOutbox.swift", "reason.utf8.count <= 64", ["count < 64"], "the last byte of the longest name"),
+    ("same", "HubDurableOutbox.swift", "omittingEmptySubsequences: false", ["true"], "no part of an identity is empty"),
+    ("same", "HubDurableOutbox.swift", "guard parts.count == 4", ["_ = 0"], "every row of the lane has this form"),
+    ("same", "HubDurableOutbox.swift", 'String(repeating: "="', ["(4 + encoded", "_ = 0"], "an encoded UUID needs no padding"),
+    ("unjudged", "HubDurableOutbox.swift", "guard code == SQLITE_OK else { throw Failure.storage(code) }", ["_ = 0"], "binding fails only when memory runs out"),
 ]
+KINDS = ("same", "unjudged", "edge")
 
 SWAPS = [
     (r" < ", " <= "), (r" <= ", " < "), (r" > ", " >= "), (r" >= ", " > "),
@@ -194,8 +198,9 @@ def run(command, folder, limit):
 
 
 def accepted(path, original, changed):
-    return any(path.endswith("/" + name) and before in original and after in changed
-               for name, before, after, _ in ACCEPTED)
+    """The kind of an accepted survivor, or None."""
+    return next((kind for kind, name, before, after, _ in ACCEPTED
+                 if path.endswith("/" + name) and before in original and any(words in changed for words in after)), None)
 
 
 def judge(folder, path, text, limit):
@@ -253,8 +258,8 @@ def main():
                 verdict, output = judge(folder, path, "\n".join(lines), 120)
             finally:
                 folders[path].put(folder)
-            if verdict == "survived" and accepted(path, original, line):
-                verdict = "accepted"
+            if verdict == "survived":
+                verdict = accepted(path, original, line) or verdict
             if verdict in ("survived", "broken"):
                 print(f"{verdict} {path}:{number + 1}\n    - {original.strip()}\n    + {line.strip()}", flush=True)
                 if verdict == "broken":
@@ -265,7 +270,7 @@ def main():
     failed = False
     for path in chosen:
         counts = {kind: sum(result == (path, kind) for result in results)
-                  for kind in ("killed", "survived", "accepted", "invalid", "broken")}
+                  for kind in ("killed", "survived", *KINDS, "invalid", "broken")}
         failed |= counts["survived"] + counts["broken"] > 0
         print(path, " ".join(f"{kind}={count}" for kind, count in counts.items()))
     return 1 if failed else 0
