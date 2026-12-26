@@ -98,7 +98,9 @@ final class BackgroundUploadService: NSObject, @unchecked Sendable {
     func drainCompletedUploads() -> [CompletedBackgroundUpload] {
         stateQueue.sync {
             let outcomes = loadCompletedUploadsLocked()
-            saveCompletedUploadsLocked([])
+            // Drained on every queue pass: emptying a file that is already empty wrote it anew
+            // each time, 5 of the 101 samples in the phone's disk-write report of 2026-12-19.
+            if !outcomes.isEmpty { saveCompletedUploadsLocked([]) }
             return outcomes
         }
     }
