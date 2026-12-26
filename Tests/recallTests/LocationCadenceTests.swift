@@ -48,6 +48,21 @@ final class LocationCadenceTests: XCTestCase {
         XCTAssertTrue(window.reserve(fixAt: at(15), now: at(15), fallback: true))
     }
 
+    /// Sends of an earlier fix finish late; they must not touch the one now in flight.
+    func testAnotherFixsResultLeavesTheReservationAndTheNewestSentFixAlone() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var window = LocationDepartureWindow()
+        window.start(at: start)
+        let at = { (seconds: Double) in start.addingTimeInterval(seconds) }
+        XCTAssertTrue(window.reserve(fixAt: at(5), now: at(5), fallback: false))
+        window.release(fixAt: at(3), now: at(6))
+        XCTAssertEqual(window.reservedFixAt, at(5))
+        XCTAssertNil(window.retryNotBefore)
+        window.noteSent(fixAt: at(5), now: at(7))
+        window.noteSent(fixAt: at(3), now: at(8))
+        XCTAssertEqual(window.lastSentFixAt, at(5), "an older fix landing late does not move it back")
+    }
+
     func testWiFiObservationsCannotCrossConnectionGenerations() {
         var connection = WiFiConnectionGeneration()
         let beforeJoin = connection.generation

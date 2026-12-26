@@ -30,6 +30,12 @@ final class HubRawEventTests: XCTestCase {
         let level = RawBatteryLevel(at: Date(timeIntervalSince1970: 1.25), percent: 80, state: "charging")
         XCTAssertEqual(String(data: try HubRawEvent.encoder.encode(level), encoding: .utf8),
                        "{\"at\":\"1970-01-01T00:00:01.250Z\",\"percent\":80,\"state\":\"charging\"}")
+        // Eight keys: an unsorted encoder would not land on this order by chance.
+        let motion = RawMotionActivity(at: Date(timeIntervalSince1970: 0), stationary: true, walking: false, running: false,
+                                       cycling: false, automotive: false, unknown: false, confidence: 2)
+        XCTAssertEqual(String(data: try HubRawEvent.encoder.encode(motion), encoding: .utf8),
+                       "{\"at\":\"1970-01-01T00:00:00.000Z\",\"automotive\":false,\"confidence\":2,\"cycling\":false,"
+                       + "\"running\":false,\"stationary\":true,\"unknown\":false,\"walking\":false}")
     }
 
     /// A motion reading equal to the last one is not sent, so a difference that goes unseen is

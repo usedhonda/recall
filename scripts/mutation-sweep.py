@@ -81,6 +81,7 @@ ACCEPTED = [
     ("HubDurableOutbox.swift", " bytes <= budget.maxBytes - externalOriginalBytes,", "", "the whole sum is checked below; this stops an overflow"),
     ("HubDurableOutbox.swift", "reservations <= budget.maxBytes - ", "", "the whole sum is checked below; this stops an overflow"),
     ("HubDurableOutbox.swift", "other <= budget.maxBytes - ", "", "the whole sum is checked below; this stops an overflow"),
+    ("HubDurableOutbox.swift", "guard version != totalsVersion", "_ = 0", "counts again, more slowly"),
     ("HubDurableOutbox.swift", "totalsVersion = version", "_ = 0", "counts again, more slowly"),
     ("HubDurableOutbox.swift", "pendingIndexRequested", "", "asks again for an index that exists"),
     ("HubDurableOutbox.swift", "priorProcessing == nil && processing == nil", "", "a lane has processing receipts always or never"),
